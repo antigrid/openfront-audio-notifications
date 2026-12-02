@@ -14,7 +14,7 @@ The filter affects only OpenFront’s **Sound Effects** channel. To hear effects
 
 - **MIRV**, **Nuke**, **Hydrogen Bomb** — can sound alongside OpenFront’s incoming strike warning.
 - **Naval Invasion** — incoming transports, except those sent by tribes.
-- **Land Attack** — new hostile land attacks, including transport landings, even with the visual alert frame off. Tribes and retreating attacks are silent.
+- **Land Attack** — off by default. New hostile land attacks, including transport landings, even with the visual alert frame off. Tribes and retreating attacks are silent.
 
   - **Attack** — a rising two-tone sweep for attacks with at least 20% of your troop count. A qualifying attack or betrayal against you starts a 15-second cooldown. Your own attack on that player opens a separate 15-second retaliation window that renews while your attack continues.
   - **Heavy** — a double sweep for attacks matching or exceeding your troop count. The first heavy attack from each attacker bypasses both windows. This exception resets when their attacks on you end.
@@ -23,16 +23,16 @@ The filter affects only OpenFront’s **Sound Effects** channel. To hear effects
 
 Silo and rival MIRV alerts track living, connected humans outside your team, including allies.
 
-- **Silo Lead Increased** — a rival’s combined silo levels exceed the previous lead. A silo under construction counts as one level. Joining or reconnecting alone is silent.
-- **Rival Nears MIRV Price** — two faint sweeps at the share you set beside the checkbox (50–95%, default 80%).
-- **Rival Can Afford MIRV** — three sweeps over a low note at full price. This alert takes priority if rivals cross both thresholds in the same scan.
+- **Silo Lead Increased** — off by default. A rival’s combined silo levels exceed the previous lead. A silo under construction counts as one level. Joining or reconnecting alone is silent.
+- **Rival Nears MIRV Price** — off by default. Two faint sweeps at the share you set beside the checkbox (50–95%, default 90%).
+- **Rival Can Afford MIRV** — off by default. Three sweeps over a low note at full price. This alert takes priority if rivals cross both thresholds in the same scan.
 
 Both MIRV alerts compare rivals’ gold with your quoted price, regardless of silo ownership. The standard price rises with each MIRV launch. A rival’s first balance after joining or reconnecting sets a silent baseline. Their alert level drops only below 90% of its threshold.
 
 ### Communication
 
 - **Quick Chat & Emoji** — direct messages to you, except those from Nations.
-- **Ally Target Request** — a blip, rising sweep and click when a teammate or ally marks someone else.
+- **Ally Target Request** — off by default. A blip, rising sweep and click when a teammate or ally marks someone else.
 
 ### Troop management
 
@@ -41,7 +41,7 @@ Both MIRV alerts compare rivals’ gold with your quoted price, regardless of si
 
 ### Gold
 
-- **Can Afford Hydrogen Bomb** — a two-note fanfare.
+- **Can Afford Hydrogen Bomb** — off by default. A two-note fanfare.
 - **Can Afford MIRV** — a four-note fanfare.
 
 After the first quote, reaching a unit’s price plays its fanfare. It resets when your gold falls below 90% of the current price. All gold alerts skip disabled units and zero-price quotes.
@@ -88,6 +88,13 @@ The script adds a draggable **🔊 Audio** panel:
 - Minimize / expand
 - Remembers settings + panel position
 
+<p>
+  <img src="assets/screenshots/audio-panel-01-sound-effects-and-threats.png" width="220" alt="Audio panel settings: volume, built-in sound effects filter and incoming threats">
+  <img src="assets/screenshots/audio-panel-02-rivals-communication-troops-and-gold.png" width="220" alt="Audio panel settings: rival alerts, communication, troop management and gold">
+  <img src="assets/screenshots/audio-panel-03-alliance-events.png" width="220" alt="Audio panel settings: alliance events">
+  <img src="assets/screenshots/audio-panel-04-ships-and-game-events.png" width="220" alt="Audio panel settings: ships and game events">
+</p>
+
 ### Tampermonkey menu command
 Use Tampermonkey’s menu for the page to quickly:
 - **Show Audio Panel / Hide Audio Panel**
@@ -114,8 +121,7 @@ node --test tests/openfront-audio-notifications.test.cjs
 
 1. Install a userscript manager:
    - Tampermonkey (Chrome/Edge) or Violentmonkey (Firefox)
-2. Install the script:
-   - `openfront-audio-notifications.user.js`
+2. Open [openfront-audio-notifications.user.js](https://raw.githubusercontent.com/antigrid/openfront-audio-notifications/main/openfront-audio-notifications.user.js) and click **Install**. Your userscript manager checks this address for updates.
 
 ### Manual install (developer)
 
@@ -130,4 +136,4 @@ node --test tests/openfront-audio-notifications.test.cjs
 
 ## License
 
-MIT
+[MIT](LICENSE)

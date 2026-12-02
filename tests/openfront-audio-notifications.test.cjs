@@ -98,7 +98,17 @@ function makeGame(players, options = {}) {
   };
 }
 
-function harness(t, { recordSounds = true, audioState = "running", savedSettings } = {}) {
+// Sounds that ship off; the harness turns them on unless a test asks for the defaults.
+const OFF_BY_DEFAULT = [
+  "landAttack", "enemyMissileSiloIncrease", "rivalMirvSoon", "rivalMirvReady",
+  "allyTargetRequest", "canAffordHydrogen",
+];
+
+function harness(t, { recordSounds = true, audioState = "running", savedSettings, defaults = false } = {}) {
+  if (!defaults) {
+    const on = Object.fromEntries(OFF_BY_DEFAULT.map((key) => [key, true]));
+    savedSettings = { ...savedSettings, sounds: { ...on, ...savedSettings?.sounds } };
+  }
   const dom = new JSDOM("<control-panel></control-panel>", { url: "https://openfront.io/", runScripts: "outside-only" });
   const w = dom.window;
   let now = 100000;
@@ -692,15 +702,15 @@ test("rival MIRV: a rival's gold sounds at the chosen share of the price, then a
   await flushAsync();
   scan();
   assert.deepEqual(h.heard, [], "gold a rival already held is the baseline");
-  h.enemy.data.gold = 19_999_999;
+  h.enemy.data.gold = 22_499_999;
   scan();
   assert.deepEqual(h.heard, []);
-  h.enemy.data.gold = 20_000_000; // 80% warning threshold
+  h.enemy.data.gold = 22_500_000; // default 90% warning threshold
   scan();
   assert.deepEqual(h.heard, ["rivalMirvSoon"]);
-  h.enemy.data.gold = 18_500_000; // above the warning's reset threshold
+  h.enemy.data.gold = 20_500_000; // above the warning's reset threshold
   scan();
-  h.enemy.data.gold = 21_000_000;
+  h.enemy.data.gold = 23_000_000;
   scan();
   assert.equal(h.heard.length, 1, "hovering at the threshold does not repeat");
   h.enemy.data.gold = 25_000_000;
@@ -745,7 +755,7 @@ test("rival MIRV counts allies, ignores teammates, Nations and the disconnected,
 
   h.me.data.alliances = [{ id: 1, other: "enemy", expiresAt: h.game.tick + 10000 }];
   const input = h.w.document.querySelector("#ofio-rival-mirv-percent");
-  assert.equal(input.value, "80");
+  assert.equal(input.value, "90");
   input.value = "60";
   input.dispatchEvent(new h.w.Event("change"));
   h.enemy.data.gold = 15_000_000;
@@ -758,6 +768,16 @@ test("rival MIRV counts allies, ignores teammates, Nations and the disconnected,
 
   const saved = harness(t, { savedSettings: { rivalMirvSoonPercent: 90 } });
   assert.equal(saved.w.document.querySelector("#ofio-rival-mirv-percent").value, "90");
+});
+
+test("defaults: quieter alerts start off and the rival MIRV warning starts at 90%", (t) => {
+  const h = harness(t, { defaults: true });
+  const doc = h.w.document;
+  for (const key of [...OFF_BY_DEFAULT, "troopCapacityWarning"]) {
+    assert.equal(doc.querySelector(`input[data-sound="${key}"]`).checked, false, key);
+  }
+  assert.equal(doc.querySelector('input[data-sound="mirv"]').checked, true);
+  assert.equal(doc.querySelector("#ofio-rival-mirv-percent").value, "90");
 });
 
 test("donations to us sound with their kind; Nations' donations are silent", (t) => {

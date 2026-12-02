@@ -126,7 +126,7 @@
     },
   ];
 
-  const RIVAL_MIRV_SOON_PERCENT = { default: 80, min: 50, max: 95 };
+  const RIVAL_MIRV_SOON_PERCENT = { default: 90, min: 50, max: 95 };
 
   function clampRivalMirvSoonPercent(value) {
     const percent = Math.round(Number(value));
@@ -148,16 +148,16 @@
       nuke: true,
       hydrogenBomb: true,
       navalInvasion: true,
-      landAttack: true,
+      landAttack: false,
       targeted: true,
-      enemyMissileSiloIncrease: true,
-      rivalMirvSoon: true,
-      rivalMirvReady: true,
+      enemyMissileSiloIncrease: false,
+      rivalMirvSoon: false,
+      rivalMirvReady: false,
       chat: true,
-      allyTargetRequest: true,
+      allyTargetRequest: false,
       troopCapacityWarning: false,
       troopCapacityCritical: true,
-      canAffordHydrogen: true,
+      canAffordHydrogen: false,
       canAffordMirv: true,
       allianceRequest: true,
       allianceRequestAccepted: true,
@@ -428,21 +428,6 @@
       delay,
       attack: 0.002,
       release: 0.02,
-    });
-  }
-
-  function arpeggio({ notes, type = "sine", volume = 0.1, noteDur = 0.08, gap = 0.03, delay = 0 }) {
-    notes.forEach((f, i) => {
-      playTone({
-        type,
-        startFreq: f,
-        endFreq: f * 1.01,
-        volume: volume * (1 - i * 0.06),
-        duration: noteDur,
-        delay: delay + i * (noteDur + gap),
-        attack: 0.004,
-        release: 0.04,
-      });
     });
   }
 
@@ -864,26 +849,6 @@
           playTone({ type: "triangle", startFreq: steps[s], volume: 0.22, duration: 0.14, delay });
         }
       });
-    },
-    infoPing() {
-      arpeggio({ notes: [880, 1175], type: "sine", volume: 0.09, noteDur: 0.06, gap: 0.04 });
-    },
-    select() {
-      playClick({ freq: 1100, volume: 0.1, duration: 0.04 });
-      playClick({ freq: 1320, volume: 0.08, duration: 0.03, delay: 0.04 });
-    },
-    deselect() {
-      playClick({ freq: 1100, volume: 0.08, duration: 0.04 });
-      playClick({ freq: 880, volume: 0.06, duration: 0.03, delay: 0.04 });
-    },
-    dialogOpen() {
-      playTone({ type: "sine", startFreq: 523, volume: 0.12, duration: 0.15 });
-      playTone({ type: "sine", startFreq: 659, volume: 0.1, duration: 0.12, delay: 0.06 });
-    },
-
-    dialogClose() {
-      playTone({ type: "sine", startFreq: 659, volume: 0.09, duration: 0.1 });
-      playTone({ type: "sine", startFreq: 523, volume: 0.08, duration: 0.12, delay: 0.04 });
     },
   };
 
