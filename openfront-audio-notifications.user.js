@@ -1,14 +1,17 @@
 // ==UserScript==
 // @name         OpenFront.io - Audio Notifications
 // @namespace    https://github.com/antigrid/openfront-audio-notifications
-// @version      0.0.1
-// @description  Plays audio notifications for game events: incoming threats (MIRV, Nuke, Hydrogen Bomb, Naval Invasion), chat/emoji messages, troop capacity warnings (64%/82%), alliance expiry & endings, betrayals, and boat arrivals
+// @version      0.1.0
+// @description  Adds configurable audio alerts for OpenFront.io events (threats, messages, alliance/game status changes, and other in-game notifications).
 // @author       antigrid (Discord: webdev.js)
 // @match        https://*.openfront.io/*
 // @match        https://*.openfront.dev/*
 // @icon         https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/svg/1f50a.svg
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
+// @grant        unsafeWindow
+// @run-at       document-idle
+// @noframes
 // @license      MIT
 // @homepageURL  https://github.com/antigrid/openfront-audio-notifications
 // @supportURL   https://github.com/antigrid/openfront-audio-notifications/issues
@@ -19,6 +22,9 @@
 (function () {
   "use strict";
 
+  const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+  if (pageWindow.OpenFrontAudioNotifications) return;
+
   const CONFIG = {
     STORAGE_KEY: "ofio-audio-notifications-settings",
     POSITION_STORAGE_KEY: "ofio-audio-notifications-position",
@@ -28,6 +34,22 @@
     DEFAULT_PANEL_VISIBLE: true,
   };
 
+  // Effects-channel cue IDs from OpenFront's src/client/sound/Sounds.ts.
+  const gameEffects = new Map([
+    ["ka-ching", "Conquer a tribe or Nation (ka-ching)"],
+    ["conquered", "Conquer a human player"],
+    ["spawn", "Choose a spawn"], ["game-start", "Spawn phase ends"],
+    ["victory", "Victory"], ["defeat", "Defeat"],
+    ["build-city", "Build a city"], ["build-factory", "Build a factory"],
+    ["build-port", "Build a port"], ["build-defense-post", "Build a defense post"],
+    ["silo-built", "Build a missile silo"], ["sam-built", "Build a SAM launcher"],
+    ["build-train-station", "Add a train station"], ["build-warship", "Build a warship"],
+    ["transport-ship", "Transport sets out"],
+    ["atom-launch", "Atom bomb launches"], ["hydrogen-launch", "Hydrogen bomb launches"],
+    ["mirv-launch", "MIRV launches"], ["atom-hit", "Atom bomb or MIRV warhead hits"],
+    ["hydrogen-hit", "Hydrogen bomb hits"],
+  ]);
+
   const SOUND_CATEGORIES = [
     {
       name: "Incoming Threats",
@@ -36,40 +58,81 @@
         { key: "nuke", label: "Nuke" },
         { key: "hydrogenBomb", label: "Hydrogen Bomb" },
         { key: "navalInvasion", label: "Naval Invasion" },
+        { key: "landAttack", label: "Land Attack", variants: [["attack", "Attack"], ["heavy", "Heavy"]] },
+        { key: "targeted", label: "Targeted by a Player" },
+        { key: "enemyMissileSiloIncrease", label: "Silo Lead Increased" },
+        { key: "rivalMirvSoon", label: "Rival Nears MIRV Price" },
+        { key: "rivalMirvReady", label: "Rival Can Afford MIRV" },
       ],
     },
     {
       name: "Communication",
-      sounds: [{ key: "chat", label: "Chat & Emoji" }],
+      sounds: [
+        { key: "chat", label: "Quick Chat & Emoji" },
+        { key: "allyTargetRequest", label: "Ally Target Request" },
+      ],
     },
     {
       name: "Troop Management",
       sounds: [
-        { key: "troopCapacityWarning", label: "Capacity Warning (64%)" },
+        { key: "troopCapacityWarning", label: "Capacity Warning (65%)" },
         { key: "troopCapacityCritical", label: "Capacity Critical (82%)" },
+      ],
+    },
+    {
+      name: "Gold",
+      sounds: [
+        { key: "canAffordHydrogen", label: "Can Afford Hydrogen Bomb" },
+        { key: "canAffordMirv", label: "Can Afford MIRV" },
       ],
     },
     {
       name: "Alliance Events",
       sounds: [
         { key: "allianceRequest", label: "Alliance Request" },
+        { key: "allianceRenewRequest", label: "Renewal Requested" },
         { key: "allianceRequestAccepted", label: "Request Accepted" },
         { key: "allianceRequestRejected", label: "Request Rejected" },
         { key: "allianceExpiringSoon", label: "Expiring Soon" },
         { key: "allianceEnded", label: "Alliance Ended" },
-        { key: "betrayed", label: "Betrayed" },
+        { key: "betrayed", label: "Betrayed You" },
+        { key: "neighborBetrayal", label: "Neighbor Betrayal" },
         { key: "allyDisconnected", label: "Ally Disconnected" },
+        { key: "neighborDisconnected", label: "Neighbor Disconnected" },
+      ],
+    },
+    {
+      name: "Ships",
+      sounds: [
+        { key: "boatArrival", label: "Boat Arrival" },
+        { key: "boatSunk", label: "Boat Sunk" },
+        { key: "warshipCombat", label: "Warship Combat" },
+        { key: "warshipDestroyed", label: "Warship Destroyed" },
+        { key: "tradeShipCaptured", label: "Trade Ship Captured" },
       ],
     },
     {
       name: "Game Events",
       sounds: [
-        { key: "boatArrival", label: "Boat Arrival" },
-        { key: "tradeShipCaptured", label: "Trade Ship Captured" },
-        { key: "warshipCombat", label: "Warship Combat" },
+        { key: "donationReceived", label: "Donation Received", variants: [["troops", "Troops"], ["gold", "Gold"]] },
+        { key: "embargo", label: "Embargo Against You" },
+        { key: "embargoLifted", label: "Embargo Lifted" },
+        { key: "weakNeighbor", label: "Weak Neighbor (≤15%)" },
+        { key: "doomsdayWarning", label: "Doomsday Clock Warning" },
+        { key: "doomsdayDecay", label: "Doomsday Troop Decay" },
+        { key: "spawnReminder", label: "Spawn Reminder (3s)" },
+        { key: "matchCountdown", label: "Final Countdown (5s)" },
       ],
     },
   ];
+
+  const RIVAL_MIRV_SOON_PERCENT = { default: 80, min: 50, max: 95 };
+
+  function clampRivalMirvSoonPercent(value) {
+    const percent = Math.round(Number(value));
+    if (!Number.isFinite(percent)) return RIVAL_MIRV_SOON_PERCENT.default;
+    return Math.max(RIVAL_MIRV_SOON_PERCENT.min, Math.min(RIVAL_MIRV_SOON_PERCENT.max, percent));
+  }
 
   let panelState = {
     enabled: CONFIG.DEFAULT_ENABLED,
@@ -77,24 +140,48 @@
     minimized: false,
     settingsOpen: false,
     panelVisible: true,
+    filterGameEffects: false,
+    selectedGameEffects: new Set(["ka-ching"]),
+    rivalMirvSoonPercent: RIVAL_MIRV_SOON_PERCENT.default,
     sounds: {
       mirv: true,
       nuke: true,
       hydrogenBomb: true,
       navalInvasion: true,
+      landAttack: true,
+      targeted: true,
+      enemyMissileSiloIncrease: true,
+      rivalMirvSoon: true,
+      rivalMirvReady: true,
       chat: true,
+      allyTargetRequest: true,
       troopCapacityWarning: false,
       troopCapacityCritical: true,
+      canAffordHydrogen: true,
+      canAffordMirv: true,
       allianceRequest: true,
       allianceRequestAccepted: true,
       allianceRequestRejected: true,
+      allianceRenewRequest: true,
       allianceExpiringSoon: true,
       allianceEnded: true,
       betrayed: true,
+      neighborBetrayal: true,
       allyDisconnected: true,
+      neighborDisconnected: true,
       boatArrival: true,
-      tradeShipCaptured: true,
+      boatSunk: true,
       warshipCombat: true,
+      warshipDestroyed: true,
+      tradeShipCaptured: true,
+      donationReceived: true,
+      embargo: true,
+      embargoLifted: true,
+      weakNeighbor: true,
+      doomsdayWarning: true,
+      doomsdayDecay: true,
+      spawnReminder: true,
+      matchCountdown: true,
     },
   };
 
@@ -107,12 +194,24 @@
         panelState.volume = Math.max(0, Math.min(100, parsed.volume ?? CONFIG.DEFAULT_VOLUME));
         panelState.minimized = parsed.minimized ?? false;
         panelState.settingsOpen = parsed.settingsOpen ?? false;
+        panelState.filterGameEffects = parsed.filterGameEffects === true;
+        if (parsed.rivalMirvSoonPercent !== undefined) {
+          panelState.rivalMirvSoonPercent = clampRivalMirvSoonPercent(parsed.rivalMirvSoonPercent);
+        }
+        if (Array.isArray(parsed.selectedGameEffects)) {
+          panelState.selectedGameEffects = new Set(parsed.selectedGameEffects.filter(key => gameEffects.has(key)));
+        }
         if (parsed.sounds) {
           Object.keys(panelState.sounds).forEach((key) => {
             if (typeof parsed.sounds[key] === "boolean") {
               panelState.sounds[key] = parsed.sounds[key];
             }
           });
+          // Older settings used one switch for both betrayal alerts.
+          if (typeof parsed.sounds.neighborBetrayal !== "boolean" &&
+            typeof parsed.sounds.betrayed === "boolean") {
+            panelState.sounds.neighborBetrayal = parsed.sounds.betrayed;
+          }
         }
       }
       panelState.panelVisible = loadPanelVisibility();
@@ -129,6 +228,9 @@
           minimized: panelState.minimized,
           settingsOpen: panelState.settingsOpen,
           sounds: panelState.sounds,
+          filterGameEffects: panelState.filterGameEffects,
+          selectedGameEffects: [...panelState.selectedGameEffects],
+          rivalMirvSoonPercent: panelState.rivalMirvSoonPercent,
         }),
       );
     } catch (_) {}
@@ -173,6 +275,7 @@
   let menuCommandId = null;
 
   function registerMenuCommand() {
+    if (typeof GM_registerMenuCommand !== "function") return;
     if (menuCommandId !== null) {
       try {
         GM_unregisterMenuCommand(menuCommandId);
@@ -211,34 +314,49 @@
     return panelState.enabled && panelState.sounds[soundKey];
   }
 
-  const HOOK_FLAG = "__ofioAudioHooked";
-
+  // From GameUpdates.ts and GameTypes.ts in OpenFront's packages/engine-api/src/game.
   const GameUpdateType = {
     Unit: 1,
-    Player: 2,
+    DisplayEvent: 3,
     DisplayChatEvent: 4,
     AllianceRequest: 5,
     AllianceRequestReply: 6,
     BrokeAlliance: 7,
     AllianceExpired: 8,
+    TargetPlayer: 10,
     Emoji: 11,
+    Win: 12,
     UnitIncoming: 14,
+    EmbargoEvent: 20,
+    DonateEvent: 23,
   };
 
   const UnitType = {
     TransportShip: "Transport",
     TradeShip: "Trade Ship",
     Warship: "Warship",
+    MissileSilo: "Missile Silo",
+    HydrogenBomb: "Hydrogen Bomb",
+    MIRV: "MIRV",
   };
 
   const MessageType = {
     MIRV_INBOUND: 4,
     NUKE_INBOUND: 5,
-    HYDROGEN_BOMB_INBOUND: 6,
-    NAVAL_INVASION_INBOUND: 7,
+    HYDROGEN_BOMB_INBOUND: 7,
+    NAVAL_INVASION_INBOUND: 8,
+    UNIT_DESTROYED: 12,
+    RENEW_ALLIANCE: 21,
   };
 
-  const TROOP_CAPACITY_WARNING_THRESHOLD = 0.64;
+  const PlayerType = {
+    // OpenFront calls bots "tribes".
+    Bot: "BOT",
+    Human: "HUMAN",
+    Nation: "NATION",
+  };
+
+  const TROOP_CAPACITY_WARNING_THRESHOLD = 0.65;
   const TROOP_CAPACITY_CRITICAL_THRESHOLD = 0.82;
 
   // Alliance expiring prompt offset in ticks (30 seconds = 300 ticks at 10 ticks/sec)
@@ -269,6 +387,7 @@
         volume = volume * (panelState.volume / 100);
       }
 
+      if (volume <= 0) return;
       const ctx = getAudioContext();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -331,6 +450,12 @@
     for (let i = 0; i < count; i++) fn(i, i * interval);
   }
 
+  function bubbles(freqs, volume) {
+    freqs.forEach((freq, i) => playTone({
+      type: "sine", startFreq: freq, endFreq: freq * 1.35, volume, duration: 0.07, delay: i * 0.11,
+    }));
+  }
+
   const SOUNDS = {
     mirv() {
       for (let i = 0; i < 5; i++) {
@@ -353,6 +478,37 @@
     },
     navalInvasion() {
       playTone({ type: "triangle", startFreq: 260, volume: 0.3, duration: 0.5 });
+    },
+    enemyMissileSiloIncrease() {
+      playTone({
+        type: "sine",
+        startFreq: 440,
+        endFreq: 660,
+        volume: 0.14,
+        duration: 0.12,
+        attack: 0.008,
+        release: 0.06,
+      });
+      playTone({
+        type: "sine",
+        startFreq: 550,
+        endFreq: 880,
+        volume: 0.12,
+        duration: 0.14,
+        delay: 0.1,
+        attack: 0.008,
+        release: 0.08,
+      });
+      playTone({
+        type: "triangle",
+        startFreq: 660,
+        endFreq: 990,
+        volume: 0.1,
+        duration: 0.16,
+        delay: 0.22,
+        attack: 0.008,
+        release: 0.1,
+      });
     },
     chat() {
       playTone({ type: "sine", startFreq: 740, volume: 0.12, duration: 0.05 });
@@ -406,6 +562,26 @@
         volume: 0.045,
         duration: 0.18,
         delay: 0.02,
+        attack: 0.004,
+        release: 0.16,
+      });
+      playTone({
+        type: "sine",
+        startFreq: 520,
+        endFreq: 520,
+        volume: 0.045,
+        duration: 0.12,
+        delay: 0.3,
+        attack: 0.004,
+        release: 0.11,
+      });
+      playTone({
+        type: "sine",
+        startFreq: 1040,
+        endFreq: 1040,
+        volume: 0.027,
+        duration: 0.18,
+        delay: 0.32,
         attack: 0.004,
         release: 0.16,
       });
@@ -468,6 +644,14 @@
         delay: 0.12,
       });
     },
+    neighborBetrayal() {
+      playTone({
+        type: "sine",
+        startFreq: 80,
+        volume: 0.3,
+        duration: 0.08,
+      });
+    },
     allyDisconnected() {
       playTone({
         type: "sine",
@@ -493,6 +677,37 @@
         startFreq: 390,
         endFreq: 350,
         volume: 0.08,
+        duration: 0.15,
+        delay: 0.28,
+        attack: 0.003,
+        release: 0.1,
+      });
+    },
+    neighborDisconnected() {
+      playTone({
+        type: "triangle",
+        startFreq: 495,
+        endFreq: 465,
+        volume: 0.11,
+        duration: 0.12,
+        attack: 0.003,
+        release: 0.08,
+      });
+      playTone({
+        type: "triangle",
+        startFreq: 390,
+        endFreq: 360,
+        volume: 0.1,
+        duration: 0.12,
+        delay: 0.14,
+        attack: 0.003,
+        release: 0.08,
+      });
+      playTone({
+        type: "triangle",
+        startFreq: 290,
+        endFreq: 260,
+        volume: 0.09,
         duration: 0.15,
         delay: 0.28,
         attack: 0.003,
@@ -554,6 +769,102 @@
           }),
       });
     },
+    warshipDestroyed() {
+      bubbles([620, 500, 400, 310, 240], 0.13);
+    },
+    boatSunk() {
+      bubbles([700, 540, 410], 0.1);
+    },
+    targeted() {
+      playTone({ type: "sine", startFreq: 1320, volume: 0.15, duration: 0.3, attack: 0.002, release: 0.26 });
+      playTone({ type: "sine", startFreq: 1320, volume: 0.06, duration: 0.3, delay: 0.28, attack: 0.002, release: 0.26 });
+    },
+    doomsdayWarning() {
+      [1000, 800, 1000, 800].forEach((freq, i) => playTone({
+        type: "square", startFreq: freq, volume: 0.09, duration: 0.03, delay: i * 0.25,
+      }));
+    },
+    doomsdayDecay() {
+      playTone({ type: "sine", startFreq: 110, volume: 0.3, duration: 1.1, attack: 0.005, release: 0.9 });
+      playTone({ type: "sine", startFreq: 220, volume: 0.14, duration: 0.9, attack: 0.005, release: 0.7 });
+      playTone({ type: "sine", startFreq: 262, volume: 0.07, duration: 0.7, attack: 0.005, release: 0.55 });
+    },
+    canAffordHydrogen() {
+      playTone({ type: "sawtooth", startFreq: 392, volume: 0.07, duration: 0.12, attack: 0.012 });
+      playTone({ type: "sawtooth", startFreq: 523, volume: 0.08, duration: 0.3, delay: 0.13, attack: 0.012, release: 0.15 });
+    },
+    canAffordMirv() {
+      playTone({ type: "sawtooth", startFreq: 392, volume: 0.07, duration: 0.1, attack: 0.012 });
+      playTone({ type: "sawtooth", startFreq: 392, volume: 0.07, duration: 0.1, delay: 0.12, attack: 0.012 });
+      playTone({ type: "sawtooth", startFreq: 523, volume: 0.07, duration: 0.12, delay: 0.24, attack: 0.012 });
+      playTone({ type: "sawtooth", startFreq: 784, volume: 0.08, duration: 0.4, delay: 0.38, attack: 0.012, release: 0.2 });
+      playTone({ type: "triangle", startFreq: 196, volume: 0.12, duration: 0.5, delay: 0.38, attack: 0.012, release: 0.2 });
+    },
+    rivalMirvSoon() {
+      playTone({ type: "sawtooth", startFreq: 2000, endFreq: 300, volume: 0.05, duration: 0.25 });
+      playTone({ type: "sawtooth", startFreq: 1800, endFreq: 280, volume: 0.05, duration: 0.25, delay: 0.14 });
+    },
+    rivalMirvReady() {
+      playTone({ type: "sawtooth", startFreq: 2000, endFreq: 300, volume: 0.09, duration: 0.3 });
+      playTone({ type: "sawtooth", startFreq: 1800, endFreq: 280, volume: 0.09, duration: 0.3, delay: 0.13 });
+      playTone({ type: "sawtooth", startFreq: 1600, endFreq: 260, volume: 0.09, duration: 0.3, delay: 0.26 });
+      playTone({ type: "sine", startFreq: 110, volume: 0.2, duration: 0.6, delay: 0.3, attack: 0.02, release: 0.3 });
+    },
+    landAttack(variant) {
+      const sweep = (freq, volume, delay) => playTone({
+        type: "sawtooth", startFreq: freq, endFreq: freq * 2, volume, duration: 0.32, delay, attack: 0.01, release: 0.08,
+      });
+      for (const delay of variant === "heavy" ? [0, 0.38] : [0]) {
+        sweep(120, 0.08, delay);
+        sweep(180, 0.05, delay);
+      }
+    },
+    allianceRenewRequest() {
+      for (const d of [0, 0.13]) {
+        playTone({ type: "sine", startFreq: 660, volume: 0.075, duration: 0.12, delay: d, release: 0.11 });
+        playTone({ type: "sine", startFreq: 1320, volume: 0.045, duration: 0.18, delay: d + 0.02, release: 0.16 });
+      }
+    },
+    allyTargetRequest() {
+      playTone({ type: "sine", startFreq: 880, volume: 0.1, duration: 0.06 });
+      playTone({ type: "sine", startFreq: 880, endFreq: 1760, volume: 0.1, duration: 0.16, delay: 0.09 });
+      playTone({ type: "square", startFreq: 1760, volume: 0.04, duration: 0.03, delay: 0.27, attack: 0.002, release: 0.02 });
+    },
+    donationReceived(kind) {
+      const notes = kind === "gold" ? [1047, 1319, 1568] : [523, 659, 784];
+      notes.forEach((freq, i) => playTone({
+        type: "triangle", startFreq: freq, duration: i === 2 ? 0.14 : 0.06, delay: i * 0.07, release: i === 2 ? 0.1 : 0.04,
+      }));
+    },
+    embargo() {
+      playTone({ type: "sine", startFreq: 1200, endFreq: 700, volume: 0.16, duration: 0.18 });
+      playTone({ type: "sine", startFreq: 300, duration: 0.16, delay: 0.2, release: 0.12 });
+    },
+    embargoLifted() {
+      playTone({ type: "sine", startFreq: 300, duration: 0.16, release: 0.12 });
+      playTone({ type: "sine", startFreq: 700, endFreq: 1200, volume: 0.16, duration: 0.18, delay: 0.18 });
+    },
+    weakNeighbor() {
+      for (let i = 0; i < 6; i++) {
+        playTone({ type: "triangle", startFreq: i % 2 ? 554 : 523, duration: 0.045, delay: i * 0.05, attack: 0.003, release: 0.02 });
+      }
+    },
+    spawnReminder() {
+      [0, 0.25, 0.5, 0.75].forEach((delay, i) => playClick({ freq: i % 2 ? 1100 : 1500, volume: 0.07, duration: 0.03, delay }));
+    },
+    // Omit the second to preview the full countdown.
+    matchCountdown(second) {
+      const steps = { 5: 880, 4: 784, 3: 698, 2: 659 };
+      const seconds = second >= 1 && second <= 5 ? [second] : [5, 4, 3, 2, 1];
+      seconds.forEach((s, delay) => {
+        if (s === 1) {
+          playTone({ type: "triangle", startFreq: 440, volume: 0.24, duration: 0.8, delay, release: 0.45 });
+          playTone({ type: "triangle", startFreq: 220, volume: 0.3, duration: 0.8, delay, release: 0.45 });
+        } else {
+          playTone({ type: "triangle", startFreq: steps[s], volume: 0.22, duration: 0.14, delay });
+        }
+      });
+    },
     infoPing() {
       arpeggio({ notes: [880, 1175], type: "sine", volume: 0.09, noteDur: 0.06, gap: 0.04 });
     },
@@ -576,664 +887,897 @@
     },
   };
 
-  const threatState = {
-    processedUnitIds: new Set(),
-    lastSoundTime: 0,
-    soundCooldown: 500,
-  };
+  const pendingSounds = new Map();
+  const lastSoundTimes = new Map();
+  const PENDING_SOUND_MAX_AGE_MS = 10000;
+
+  // After catch-up, each population scan rebuilds its baseline silently.
+  let resyncing = false;
+
+  function requestSound(key, cooldown = 500, maxAge = PENDING_SOUND_MAX_AGE_MS, variant) {
+    if (!resyncing && isSoundEnabled(key) && !pendingSounds.has(key)) {
+      pendingSounds.set(key, { queuedAt: Date.now(), cooldown, maxAge, variant });
+    }
+  }
+
+  function isReplay(game) {
+    try {
+      return Boolean(game?.config?.()?.isReplay?.());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isCatchingUp(game) {
+    try {
+      return Boolean(game?.isCatchingUp?.());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function canNotify(game) {
+    return !destroyed && game != null && game === activeGame && !isReplay(game) &&
+      !isCatchingUp(game) && !game.inSpawnPhase?.() && Boolean(game.myPlayer?.()?.isAlive?.());
+  }
+
+  function canPlay(key, game) {
+    return key === "spawnReminder" ? canRemindSpawn(game) : canNotify(game);
+  }
+
+  function flushSounds() {
+    const now = Date.now();
+    for (const [key, pending] of pendingSounds) {
+      if (!isSoundEnabled(key) || now - pending.queuedAt > pending.maxAge || !canPlay(key, activeGame)) {
+        pendingSounds.delete(key);
+        continue;
+      }
+      if (now - (lastSoundTimes.get(key) ?? -Infinity) < pending.cooldown) continue;
+      try {
+        if (getAudioContext().state !== "running") continue;
+        SOUNDS[key](pending.variant);
+        lastSoundTimes.set(key, now);
+        pendingSounds.delete(key);
+      } catch (error) {
+        console.warn("[OpenFront Audio] Could not play", key, error);
+      }
+    }
+  }
+
+  // GameView.player() and playerBySmallID() throw for unknown IDs.
+  function lookupPlayer(game, id) {
+    try {
+      if (typeof id === "string") return game.player?.(id) ?? null;
+      if (typeof id === "number") return game.playerBySmallID?.(id) ?? null;
+    } catch (_) {}
+    return null;
+  }
+
+  function isNation(game, id) {
+    return lookupPlayer(game, id)?.type?.() === PlayerType.Nation;
+  }
+
+  function unitOwner(game, updates, unitID) {
+    const update = (updates?.[GameUpdateType.Unit] ?? []).find((u) => u.id === unitID);
+    if (update) return lookupPlayer(game, update.ownerID);
+    try {
+      return game.unit?.(unitID)?.owner?.() ?? null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const threatState = { processedUnitIds: new Set() };
 
   function handleIncomingThreats(game, updates) {
-    if (!updates) return;
-
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) return;
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const incomingUnits = updates[GameUpdateType.UnitIncoming];
-    if (!incomingUnits?.length) return;
-
-    const now = Date.now();
-
-    for (const event of incomingUnits) {
-      if (event.playerID !== mySmallID) continue;
-      if (threatState.processedUnitIds.has(event.unitID)) continue;
-
+    const me = game.myPlayer();
+    const soundByMessage = {
+      [MessageType.MIRV_INBOUND]: "mirv",
+      [MessageType.NUKE_INBOUND]: "nuke",
+      [MessageType.HYDROGEN_BOMB_INBOUND]: "hydrogenBomb",
+      [MessageType.NAVAL_INVASION_INBOUND]: "navalInvasion",
+    };
+    for (const event of updates?.[GameUpdateType.UnitIncoming] ?? []) {
+      if (event.playerID !== me.smallID()) continue;
+      const key = soundByMessage[event.messageType];
+      if (!key || threatState.processedUnitIds.has(event.unitID)) continue;
       threatState.processedUnitIds.add(event.unitID);
-
-      if (now - threatState.lastSoundTime >= threatState.soundCooldown) {
-        let soundPlayed = false;
-        switch (event.messageType) {
-          case MessageType.MIRV_INBOUND:
-            if (isSoundEnabled("mirv")) {
-              SOUNDS.mirv();
-              soundPlayed = true;
-            }
-            break;
-          case MessageType.NUKE_INBOUND:
-            if (isSoundEnabled("nuke")) {
-              SOUNDS.nuke();
-              soundPlayed = true;
-            }
-            break;
-          case MessageType.HYDROGEN_BOMB_INBOUND:
-            if (isSoundEnabled("hydrogenBomb")) {
-              SOUNDS.hydrogenBomb();
-              soundPlayed = true;
-            }
-            break;
-          case MessageType.NAVAL_INVASION_INBOUND:
-            if (isSoundEnabled("navalInvasion")) {
-              SOUNDS.navalInvasion();
-              soundPlayed = true;
-            }
-            break;
-        }
-        if (soundPlayed) threatState.lastSoundTime = now;
-      }
+      // An unknown owner must not silence an incoming transport warning.
+      if (key === "navalInvasion" &&
+        unitOwner(game, updates, event.unitID)?.type?.() === PlayerType.Bot) continue;
+      requestSound(key);
     }
-
     if (threatState.processedUnitIds.size > 100) {
-      const ids = Array.from(threatState.processedUnitIds);
-      threatState.processedUnitIds = new Set(ids.slice(-50));
+      threatState.processedUnitIds = new Set([...threatState.processedUnitIds].slice(-50));
     }
   }
 
-  const chatState = {
-    lastSoundTime: 0,
-    soundCooldown: 300,
-  };
+  // The regular alert uses the cutoff and timing from src/client/hud/layers/AlertFrame.ts.
+  const ALERT_FRAME_MIN_SHARE = 1 / 5;
+  const ALERT_FRAME_WINDOW_TICKS = 150;
+  const HEAVY_ATTACK_SHARE = 1;
+  const landAttackState = { seen: new Set(), frameTick: null, ourAttackTicks: new Map(), heavyAttackers: new Set() };
+
+  function handleLandAttackNotifications(game, updates) {
+    const state = landAttackState;
+    const me = game.myPlayer();
+    const tick = game.ticks();
+    // An ongoing attack renews the retaliation window.
+    for (const attack of me.outgoingAttacks?.() ?? []) {
+      if (attack.targetID === 0 || attack.retreating) continue;
+      const startedAt = state.ourAttackTicks.get(attack.targetID);
+      if (startedAt === undefined || tick - startedAt >= ALERT_FRAME_WINDOW_TICKS) state.ourAttackTicks.set(attack.targetID, tick);
+    }
+    for (const [id, startedAt] of state.ourAttackTicks) {
+      if (tick - startedAt > ALERT_FRAME_WINDOW_TICKS) state.ourAttackTicks.delete(id);
+    }
+    if ((updates?.[GameUpdateType.BrokeAlliance] ?? []).some((event) => event.betrayedID === me.smallID())) {
+      state.frameTick = tick;
+    }
+    const inCooldown = state.frameTick !== null && tick - state.frameTick < ALERT_FRAME_WINDOW_TICKS;
+    const myTroops = me.troops();
+    const seen = new Set();
+    const attackers = new Set();
+    let variant = null;
+    for (const attack of me.incomingAttacks?.() ?? []) {
+      seen.add(attack.id);
+      attackers.add(attack.attackerID);
+      if (state.seen.has(attack.id) || attack.retreating) continue;
+      const attacker = lookupPlayer(game, attack.attackerID);
+      if (attacker?.type?.() === PlayerType.Bot || (attacker && me.isFriendly?.(attacker))) continue;
+      const ourAttack = state.ourAttackTicks.get(attack.attackerID);
+      const retaliation = ourAttack !== undefined && tick - ourAttack < ALERT_FRAME_WINDOW_TICKS;
+      const frame = !inCooldown && !retaliation && attack.troops >= myTroops * ALERT_FRAME_MIN_SHARE;
+      if (frame) state.frameTick = tick;
+      const heavy = attack.troops >= myTroops * HEAVY_ATTACK_SHARE;
+      // Reinforcements get new attack IDs, so track the heavy alert exception by attacker.
+      const newHeavy = heavy && !state.heavyAttackers.has(attack.attackerID);
+      if (heavy) state.heavyAttackers.add(attack.attackerID);
+      if (frame || newHeavy) variant = heavy ? "heavy" : variant ?? "attack";
+    }
+    state.seen = seen;
+    for (const id of state.heavyAttackers) if (!attackers.has(id)) state.heavyAttackers.delete(id);
+    if (variant === null) return;
+    const pending = pendingSounds.get("landAttack");
+    if (pending) {
+      if (variant === "heavy") pending.variant = "heavy";
+    } else {
+      requestSound("landAttack", 1000, PENDING_SOUND_MAX_AGE_MS, variant);
+    }
+  }
+
+  function handleDisplayEventNotifications(game, updates) {
+    const id = game.myPlayer().smallID();
+    for (const event of updates?.[GameUpdateType.DisplayEvent] ?? []) {
+      if (event.playerID !== id) continue;
+      if (event.messageType === MessageType.RENEW_ALLIANCE) {
+        // For renewals, focusPlayerID identifies the requesting ally.
+        const type = lookupPlayer(game, event.focusPlayerID)?.type?.();
+        if (type !== PlayerType.Nation && type !== PlayerType.Bot) requestSound("allianceRenewRequest", 300);
+      } else if (event.messageType === MessageType.UNIT_DESTROYED && event.message === "events_display.unit_destroyed") {
+        // Captures and voluntary deletions share this message type.
+        const unit = event.params?.unit;
+        if (unit === "unit_type.warship") requestSound("warshipDestroyed", 300);
+        else if (unit === "unit_type.boat") requestSound("boatSunk", 300);
+      }
+    }
+  }
+
+  function handleTargetNotifications(game, updates) {
+    const me = game.myPlayer();
+    for (const event of updates?.[GameUpdateType.TargetPlayer] ?? []) {
+      if (event.playerID === me.smallID()) continue;
+      if (event.targetID === me.smallID()) {
+        requestSound("targeted", 1000);
+        continue;
+      }
+      const requester = lookupPlayer(game, event.playerID);
+      if (requester && me.isFriendly?.(requester)) requestSound("allyTargetRequest", 1000);
+    }
+  }
+
+  function handleDonationNotifications(game, updates) {
+    const me = game.myPlayer();
+    for (const event of updates?.[GameUpdateType.DonateEvent] ?? []) {
+      // DonateEvent uses string player IDs.
+      if (event.recipientId !== me.id() || event.senderId === me.id() || isNation(game, event.senderId)) continue;
+      requestSound("donationReceived", 300, PENDING_SOUND_MAX_AGE_MS, event.donationType === "gold" ? "gold" : "troops");
+    }
+  }
+
+  // A qualifying start counts for the lift alert even when its sound is muted.
+  const embargoState = { announced: new Set() };
+
+  function handleEmbargoNotifications(game, updates) {
+    const me = game.myPlayer();
+    const id = me.smallID();
+    for (const event of updates?.[GameUpdateType.EmbargoEvent] ?? []) {
+      if (event.embargoedID !== id || event.playerID === id) continue;
+      if (event.event === "stop") {
+        if (embargoState.announced.delete(event.playerID)) requestSound("embargoLifted", 1000);
+        continue;
+      }
+      if (event.event !== "start") continue;
+      if (isNation(game, event.playerID)) continue;
+      // AttackExecution imposes a temporary embargo on the defender's behalf.
+      if ((me.outgoingAttacks?.() ?? []).some((attack) => attack.targetID === event.playerID)) continue;
+      embargoState.announced.add(event.playerID);
+      requestSound("embargo", 1000);
+    }
+  }
+
+  const SPAWN_REMINDER_SECONDS = 3;
+  const spawnReminderState = { done: false };
+
+  function canRemindSpawn(game) {
+    if (destroyed || game == null || game !== activeGame || isReplay(game) || isCatchingUp(game) ||
+      !game.inSpawnPhase?.()) return false;
+    const config = game.config?.();
+    const gameConfig = config?.gameConfig?.();
+    // Singleplayer has no spawn deadline.
+    if (config?.isRandomSpawn?.() || config?.isIntentionalSpectator?.() ||
+      gameConfig?.gameType === "Singleplayer" || gameConfig?.tutorial === true) return false;
+    return game.myPlayer?.()?.hasSpawned?.() === false;
+  }
+
+  function handleSpawnReminder(game) {
+    if (spawnReminderState.done || !canRemindSpawn(game)) return;
+    const end = game.config().numSpawnPhaseTurns?.();
+    const ticks = game.ticks?.();
+    // OpenFront runs ten ticks per game second.
+    if (!Number.isFinite(end) || !Number.isFinite(ticks) || end - ticks > SPAWN_REMINDER_SECONDS * 10) return;
+    spawnReminderState.done = true;
+    requestSound("spawnReminder", 0, 3000);
+  }
 
   function handleChatNotifications(game, updates) {
-    if (!updates) return;
-
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) return;
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const now = Date.now();
-    if (now - chatState.lastSoundTime < chatState.soundCooldown) return;
-
-    // Chat: playerID is who sees the message, isFrom=true means it's FROM another player (incoming)
-    const chatEvents = updates[GameUpdateType.DisplayChatEvent] ?? [];
-    for (const event of chatEvents) {
-      if (event.playerID === mySmallID && event.isFrom) {
-        if (isSoundEnabled("chat")) {
-          SOUNDS.chat();
-          chatState.lastSoundTime = now;
-        }
-        return;
-      }
-    }
-
-    const emojiEvents = updates[GameUpdateType.Emoji] ?? [];
-    for (const event of emojiEvents) {
-      const recipientID = event.emoji?.recipientID;
-      const senderID = event.emoji?.senderID;
-      if (recipientID === mySmallID && senderID !== mySmallID) {
-        if (isSoundEnabled("chat")) {
-          SOUNDS.chat();
-          chatState.lastSoundTime = now;
-        }
-        return;
-      }
+    const id = game.myPlayer().smallID();
+    const chat = updates?.[GameUpdateType.DisplayChatEvent] ?? [];
+    const emoji = updates?.[GameUpdateType.Emoji] ?? [];
+    // For incoming quick chats, recipient is the sender's string ID.
+    if (chat.some((event) => event.playerID === id && event.isFrom && !isNation(game, event.recipient)) ||
+      emoji.some((event) => event.emoji?.recipientID === id && event.emoji?.senderID !== id &&
+        !isNation(game, event.emoji?.senderID))) {
+      requestSound("chat", 300);
     }
   }
-
-  const allianceRequestState = {
-    lastSoundTime: 0,
-    soundCooldown: 300,
-  };
 
   function handleAllianceRequestNotifications(game, updates) {
-    if (!updates) return;
-
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) return;
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const now = Date.now();
-
-    const allianceRequests = updates[GameUpdateType.AllianceRequest] ?? [];
-    for (const event of allianceRequests) {
-      if (event.recipientID === mySmallID && event.requestorID !== mySmallID) {
-        try {
-          const requestor = game.playerBySmallID?.(event.requestorID);
-          if (!requestor?.isAlive?.()) {
-            continue;
-          }
-        } catch (_) {
-          continue;
-        }
-
-        if (now - allianceRequestState.lastSoundTime >= allianceRequestState.soundCooldown) {
-          if (isSoundEnabled("allianceRequest")) {
-            SOUNDS.allianceRequest();
-            allianceRequestState.lastSoundTime = now;
-          }
-        }
-        return;
+    const id = game.myPlayer().smallID();
+    for (const event of updates?.[GameUpdateType.AllianceRequest] ?? []) {
+      if (event.recipientID === id && event.requestorID !== id && !isNation(game, event.requestorID) &&
+        lookupPlayer(game, event.requestorID)?.isAlive?.()) {
+        requestSound("allianceRequest", 300);
       }
     }
-
-    const allianceReplies = updates[GameUpdateType.AllianceRequestReply] ?? [];
-    for (const event of allianceReplies) {
-      if (event.request?.requestorID === mySmallID && event.request?.recipientID !== mySmallID) {
-        if (now - allianceRequestState.lastSoundTime >= allianceRequestState.soundCooldown) {
-          if (event.accepted) {
-            if (isSoundEnabled("allianceRequestAccepted")) {
-              SOUNDS.allianceRequestAccepted();
-              allianceRequestState.lastSoundTime = now;
-            }
-          } else {
-            if (isSoundEnabled("allianceRequestRejected")) {
-              SOUNDS.allianceRequestRejected();
-              allianceRequestState.lastSoundTime = now;
-            }
-          }
-        }
-        return;
+    for (const event of updates?.[GameUpdateType.AllianceRequestReply] ?? []) {
+      if (event.request?.requestorID === id && event.request.recipientID !== id) {
+        requestSound(event.accepted ? "allianceRequestAccepted" : "allianceRequestRejected", 300);
       }
     }
   }
 
-  const troopCapacityState = {
-    lastLevel: null, // null = unknown, 'normal', 'warning', 'critical'
-    lastSoundTime: 0,
-    soundCooldown: 5000,
-  };
+  const troopCapacityState = { lastLevel: 0 };
 
   function handleTroopCapacityNotifications(game) {
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) {
-      troopCapacityState.lastLevel = null;
-      return;
-    }
-
-    const troops = myPlayer.troops?.();
-    const config = game?.config?.();
-    if (troops === undefined || !config) return;
-
-    const maxTroops = config.maxTroops?.(myPlayer);
-    if (!maxTroops || maxTroops <= 0) return;
-
+    const me = game.myPlayer();
+    const troops = me.troops?.();
+    const maxTroops = game.config?.()?.maxTroops?.(me);
+    if (!Number.isFinite(troops) || !Number.isFinite(maxTroops) || maxTroops <= 0) return;
     const ratio = troops / maxTroops;
-    const now = Date.now();
-
-    let currentLevel = "normal";
-    if (ratio >= TROOP_CAPACITY_CRITICAL_THRESHOLD) {
-      currentLevel = "critical";
-    } else if (ratio >= TROOP_CAPACITY_WARNING_THRESHOLD) {
-      currentLevel = "warning";
+    const level = ratio >= TROOP_CAPACITY_CRITICAL_THRESHOLD ? 2 :
+      ratio >= TROOP_CAPACITY_WARNING_THRESHOLD ? 1 : 0;
+    if (level < 2) pendingSounds.delete("troopCapacityCritical");
+    if (level !== 1) pendingSounds.delete("troopCapacityWarning");
+    if (level > troopCapacityState.lastLevel) {
+      requestSound(level === 2 ? "troopCapacityCritical" : "troopCapacityWarning", 5000);
     }
-
-    // Only play sound when transitioning to a higher level
-    const levelPriority = { normal: 0, warning: 1, critical: 2 };
-    const lastPriority = levelPriority[troopCapacityState.lastLevel] ?? -1;
-    const currentPriority = levelPriority[currentLevel];
-
-    if (currentPriority > lastPriority && now - troopCapacityState.lastSoundTime >= troopCapacityState.soundCooldown) {
-      if (currentLevel === "critical" && isSoundEnabled("troopCapacityCritical")) {
-        SOUNDS.troopCapacityCritical();
-        troopCapacityState.lastSoundTime = now;
-      } else if (currentLevel === "warning" && isSoundEnabled("troopCapacityWarning")) {
-        SOUNDS.troopCapacityWarning();
-        troopCapacityState.lastSoundTime = now;
-      }
-    }
-
-    troopCapacityState.lastLevel = currentLevel;
+    troopCapacityState.lastLevel = level;
   }
 
-  const allianceExpiringState = {
-    notifiedAllianceIds: new Set(),
-    lastSoundTime: 0,
-    soundCooldown: 1000,
-  };
+  // Renewals change the expiry but keep the partner ID.
+  const allianceExpiringState = { notifiedExpiries: new Map() };
 
   function handleAllianceExpiringNotifications(game) {
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) {
-      allianceExpiringState.notifiedAllianceIds.clear();
-      return;
-    }
-
-    const alliances = myPlayer.alliances?.();
-    if (!alliances?.length) return;
-
-    const currentTicks = game?.ticks?.();
-    if (currentTicks === undefined) return;
-
-    const now = Date.now();
-
+    const alliances = game.myPlayer().alliances?.() ?? [];
+    const ticks = game.ticks?.();
+    if (!Number.isFinite(ticks)) return;
+    const configuredOffset = game.config?.()?.allianceExtensionPromptOffset?.();
+    const offset = Number.isFinite(configuredOffset) ? configuredOffset : ALLIANCE_EXTENSION_PROMPT_OFFSET;
+    const activePartners = new Set();
     for (const alliance of alliances) {
-      try {
-        const otherPlayer = game.playerBySmallID?.(alliance.other);
-        if (!otherPlayer?.isAlive?.()) {
-          continue;
-        }
-      } catch (_) {
-        continue;
-      }
-
-      if (alliance.expiresAt > currentTicks + ALLIANCE_EXTENSION_PROMPT_OFFSET) {
-        allianceExpiringState.notifiedAllianceIds.delete(alliance.id);
-        continue;
-      }
-
-      if (allianceExpiringState.notifiedAllianceIds.has(alliance.id)) {
-        continue;
-      }
-
-      allianceExpiringState.notifiedAllianceIds.add(alliance.id);
-
-      if (now - allianceExpiringState.lastSoundTime >= allianceExpiringState.soundCooldown) {
-        if (isSoundEnabled("allianceExpiringSoon")) {
-          SOUNDS.allianceRequest();
-          allianceExpiringState.lastSoundTime = now;
-        }
-      }
+      activePartners.add(alliance.other);
+      if (!Number.isFinite(alliance.expiresAt) || alliance.expiresAt <= ticks) continue;
+      if (alliance.expiresAt > ticks + offset) continue;
+      // AllianceView.other is a string PlayerID.
+      if (!lookupPlayer(game, alliance.other)?.isAlive?.()) continue;
+      if (allianceExpiringState.notifiedExpiries.get(alliance.other) === alliance.expiresAt) continue;
+      allianceExpiringState.notifiedExpiries.set(alliance.other, alliance.expiresAt);
+      requestSound("allianceExpiringSoon", 1000);
     }
-
-    const activeAllianceIds = new Set(alliances.map((a) => a.id));
-    for (const id of allianceExpiringState.notifiedAllianceIds) {
-      if (!activeAllianceIds.has(id)) {
-        allianceExpiringState.notifiedAllianceIds.delete(id);
-      }
+    for (const partner of allianceExpiringState.notifiedExpiries.keys()) {
+      if (!activePartners.has(partner)) allianceExpiringState.notifiedExpiries.delete(partner);
     }
   }
-
-  const allianceEndedState = {
-    lastSoundTime: 0,
-    soundCooldown: 500,
-  };
 
   function handleAllianceEndedNotifications(game, updates) {
-    if (!updates) return;
-
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) return;
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const allianceExpiredEvents = updates[GameUpdateType.AllianceExpired] ?? [];
-    if (!allianceExpiredEvents.length) return;
-
-    const now = Date.now();
-
-    for (const event of allianceExpiredEvents) {
-      if (event.player1ID !== mySmallID && event.player2ID !== mySmallID) {
-        continue;
-      }
-
-      const otherPlayerID = event.player1ID === mySmallID ? event.player2ID : event.player1ID;
-      try {
-        const otherPlayer = game.playerBySmallID?.(otherPlayerID);
-        if (!otherPlayer?.isAlive?.()) {
-          continue;
-        }
-      } catch (_) {
-        continue;
-      }
-
-      if (now - allianceEndedState.lastSoundTime >= allianceEndedState.soundCooldown) {
-        if (isSoundEnabled("allianceEnded")) {
-          SOUNDS.allianceEnded();
-          allianceEndedState.lastSoundTime = now;
-        }
-        return;
-      }
+    const id = game.myPlayer().smallID();
+    for (const event of updates?.[GameUpdateType.AllianceExpired] ?? []) {
+      const other = event.player1ID === id ? event.player2ID : event.player2ID === id ? event.player1ID : null;
+      if (other !== null && lookupPlayer(game, other)?.isAlive?.()) requestSound("allianceEnded");
     }
   }
 
-  const betrayalState = {
-    lastSoundTime: 0,
-    soundCooldown: 300,
-  };
+  const BORDER_ALERT_MAX_AGE_MS = 10000;
+  const borderAlertState = { pending: new Map(), request: null, nextQueryAt: 0 };
+
+  function queueBorderAlert(sound, id) {
+    if (resyncing || !isSoundEnabled(sound)) return;
+    let ids = borderAlertState.pending.get(sound);
+    if (!ids) borderAlertState.pending.set(sound, ids = new Map());
+    ids.set(id, { at: Date.now() });
+  }
 
   function handleBetrayalNotifications(game, updates) {
-    if (!updates) return;
-
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) return;
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const brokeAllianceEvents = updates[GameUpdateType.BrokeAlliance] ?? [];
-    if (!brokeAllianceEvents.length) return;
-
-    const now = Date.now();
-
-    for (const event of brokeAllianceEvents) {
-      const traitorID = event.traitorID;
-      const betrayedID = event.betrayedID;
-
-      if (traitorID === mySmallID) {
-        continue;
-      }
-
-      try {
-        const traitor = game.playerBySmallID?.(traitorID);
-        if (traitor && myPlayer.isOnSameTeam(traitor)) {
-          continue;
-        }
-
-        const betrayed = game.playerBySmallID?.(betrayedID);
-        if (betrayed?.isDisconnected?.() || betrayed?.isTraitor?.()) {
-          continue;
-        }
-      } catch (_) {
-        // If we can't lookup players, still play the sound
-      }
-
-      if (now - betrayalState.lastSoundTime >= betrayalState.soundCooldown) {
-        if (isSoundEnabled("betrayed")) {
-          SOUNDS.betrayed();
-          betrayalState.lastSoundTime = now;
-        }
-        return;
+    const me = game.myPlayer();
+    if (me.isDisconnected?.()) return;
+    for (const event of updates?.[GameUpdateType.BrokeAlliance] ?? []) {
+      if (event.traitorID === me.smallID()) continue;
+      // BrokeAlliance also covers penalty-free breaks.
+      const betrayed = lookupPlayer(game, event.betrayedID);
+      if (betrayed?.isTraitor?.() || betrayed?.isDisconnected?.()) continue;
+      if (event.betrayedID === me.smallID()) {
+        requestSound("betrayed", 300);
+      } else {
+        queueBorderAlert("neighborBetrayal", event.traitorID);
       }
     }
   }
 
-  const boatArrivalState = {
-    trackedBoats: new Set(),
-    lastSoundTime: 0,
-    soundCooldown: 300,
-  };
+  async function checkBorderAlerts(game) {
+    const state = borderAlertState;
+    if (!canNotify(game)) {
+      state.pending.clear();
+      state.request = null;
+      return;
+    }
+    const now = Date.now();
+    for (const [sound, ids] of state.pending) {
+      for (const [id, event] of ids) {
+        if (!isSoundEnabled(sound) || now - event.at > BORDER_ALERT_MAX_AGE_MS) ids.delete(id);
+      }
+      if (!ids.size) state.pending.delete(sound);
+    }
+    const me = game.myPlayer();
+    if (state.request || !state.pending.size || now < state.nextQueryAt ||
+      typeof me.borderTiles !== "function" || typeof game.neighbors !== "function" ||
+      typeof game.ownerID !== "function" || typeof game.isLand !== "function") return;
+
+    const request = {
+      game,
+      events: new Map([...state.pending].map(([sound, ids]) => [sound, new Map(ids)])),
+    };
+    state.request = request;
+    state.nextQueryAt = now + 500;
+    try {
+      const result = await me.borderTiles();
+      if (state.request !== request || !canNotify(game) || game.myPlayer() !== me) return;
+      const tiles = result?.borderTiles;
+      if (!tiles || typeof tiles[Symbol.iterator] !== "function") return;
+      const landNeighbors = new Set();
+      for (const tile of tiles) {
+        // Tile ownership can change while the worker computes the border.
+        if (!game.isLand(tile) || game.ownerID(tile) !== me.smallID()) continue;
+        for (const neighbor of game.neighbors(tile)) {
+          if (game.isLand(neighbor)) landNeighbors.add(game.ownerID(neighbor));
+        }
+      }
+      let heard = false;
+      for (const [sound, events] of request.events) {
+        const pending = state.pending.get(sound);
+        const nearby = [];
+        for (const [id, event] of events) {
+          if (pending?.get(id) === event) pending.delete(id);
+          if (landNeighbors.has(id) && Date.now() - event.at <= BORDER_ALERT_MAX_AGE_MS) nearby.push(id);
+        }
+        if (pending && !pending.size) state.pending.delete(sound);
+        if (nearby.length && isSoundEnabled(sound)) {
+          requestSound(sound, 300);
+          borderAlertHeard[sound]?.(nearby);
+          heard = true;
+        }
+      }
+      if (heard) flushSounds();
+    } catch (error) {
+      if (state.request === request && !failedHandlers.has(checkBorderAlerts)) {
+        failedHandlers.add(checkBorderAlerts);
+        console.warn("[OpenFront Audio] Could not check neighboring players", error);
+      }
+    } finally {
+      if (state.request === request) state.request = null;
+    }
+  }
 
   function handleBoatArrivalNotifications(game, updates) {
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) return;
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const now = Date.now();
-
-    const unitUpdates = updates?.[GameUpdateType.Unit];
-    if (unitUpdates?.length) {
-      for (const unitUpdate of unitUpdates) {
-        if (unitUpdate.unitType !== UnitType.TransportShip) continue;
-        if (unitUpdate.ownerID !== mySmallID) continue;
-
-        if (unitUpdate.isActive) {
-          boatArrivalState.trackedBoats.add(unitUpdate.id);
-        }
-      }
-    }
-
-    for (const unitId of boatArrivalState.trackedBoats) {
-      try {
-        const unit = game.unit?.(unitId);
-
-        if (!unit || !unit.data?.isActive) {
-          boatArrivalState.trackedBoats.delete(unitId);
-          if (now - boatArrivalState.lastSoundTime >= boatArrivalState.soundCooldown) {
-            if (isSoundEnabled("boatArrival")) {
-              SOUNDS.boatArrival();
-              boatArrivalState.lastSoundTime = now;
-            }
-          }
-        }
-      } catch (_) {
-        boatArrivalState.trackedBoats.delete(unitId);
+    const id = game.myPlayer().smallID();
+    for (const unit of updates?.[GameUpdateType.Unit] ?? []) {
+      // Landings can omit reachedTarget, and recalls can end on the target tile.
+      const landed = unit.reachedTarget || (unit.targetTile != null && unit.pos === unit.targetTile);
+      if (unit.unitType === UnitType.TransportShip && unit.ownerID === id &&
+        !unit.isActive && landed && !unit.transportShipState?.isRetreating) {
+        requestSound("boatArrival", 300);
       }
     }
   }
 
-  const allyDisconnectedState = {
-    notifiedDisconnected: new Map(),
-    lastSoundTime: 0,
-    soundCooldown: 500,
-  };
+  const disconnectedState = { notifiedDisconnected: new Set() };
 
-  function handleAllyDisconnectedNotifications(game) {
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) {
-      allyDisconnectedState.notifiedDisconnected.clear();
-      return;
+  function handleDisconnectedNotifications(game) {
+    const me = game.myPlayer();
+    const disconnected = new Set();
+    for (const player of game.players?.() ?? []) {
+      const id = player.smallID();
+      if (id === me.smallID() || !player.isAlive?.() || !player.isDisconnected?.()) continue;
+      disconnected.add(id);
+      if (disconnectedState.notifiedDisconnected.has(id)) continue;
+      if (me.isFriendly?.(player)) requestSound("allyDisconnected");
+      else queueBorderAlert("neighborDisconnected", id);
     }
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const now = Date.now();
-
-    try {
-      const players = game.players?.();
-      if (!players) return;
-
-      const currentFriendlyIds = new Set();
-
-      for (const player of players) {
-        const playerId = player.smallID?.();
-        if (playerId === undefined || playerId === mySmallID) continue;
-
-        if (!myPlayer.isFriendly?.(player, true)) continue;
-
-        currentFriendlyIds.add(playerId);
-
-        if (!player.isAlive?.()) {
-          allyDisconnectedState.notifiedDisconnected.delete(playerId);
-          continue;
-        }
-
-        const isDisconnected = player.isDisconnected?.();
-        const wasNotified = allyDisconnectedState.notifiedDisconnected.get(playerId);
-
-        if (isDisconnected && !wasNotified) {
-          allyDisconnectedState.notifiedDisconnected.set(playerId, true);
-
-          if (now - allyDisconnectedState.lastSoundTime >= allyDisconnectedState.soundCooldown) {
-            if (isSoundEnabled("allyDisconnected")) {
-              SOUNDS.allyDisconnected();
-              allyDisconnectedState.lastSoundTime = now;
-            }
-          }
-        } else if (!isDisconnected && wasNotified) {
-          allyDisconnectedState.notifiedDisconnected.set(playerId, false);
-        }
-      }
-
-      for (const trackedId of allyDisconnectedState.notifiedDisconnected.keys()) {
-        if (!currentFriendlyIds.has(trackedId)) {
-          allyDisconnectedState.notifiedDisconnected.delete(trackedId);
-        }
-      }
-    } catch (_) {
-    }
+    disconnectedState.notifiedDisconnected = disconnected;
   }
 
-  const tradeShipCapturedState = {
-    trackedTradeShips: new Set(),
-    notifiedCapturedShips: new Set(),
-    lastSoundTime: 0,
-    soundCooldown: 500,
-  };
+  const tradeShipCapturedState = { notifiedCapturedShips: new Set() };
 
   function handleTradeShipCapturedNotifications(game, updates) {
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) {
-      tradeShipCapturedState.trackedTradeShips.clear();
-      tradeShipCapturedState.notifiedCapturedShips.clear();
-      return;
-    }
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const now = Date.now();
-
-    const unitUpdates = updates?.[GameUpdateType.Unit];
-    if (!unitUpdates?.length) return;
-
-    for (const unitUpdate of unitUpdates) {
-      if (unitUpdate.unitType !== UnitType.TradeShip) continue;
-
-      if (!unitUpdate.isActive) {
-        tradeShipCapturedState.trackedTradeShips.delete(unitUpdate.id);
-        tradeShipCapturedState.notifiedCapturedShips.delete(unitUpdate.id);
-        continue;
+    const id = game.myPlayer().smallID();
+    for (const unit of updates?.[GameUpdateType.Unit] ?? []) {
+      if (unit.unitType !== UnitType.TradeShip) continue;
+      if (unit.lastOwnerID === id && unit.ownerID !== id &&
+        !tradeShipCapturedState.notifiedCapturedShips.has(unit.id)) {
+        tradeShipCapturedState.notifiedCapturedShips.add(unit.id);
+        requestSound("tradeShipCaptured");
       }
-
-      if (
-        unitUpdate.lastOwnerID === mySmallID &&
-        unitUpdate.ownerID !== mySmallID &&
-        !tradeShipCapturedState.notifiedCapturedShips.has(unitUpdate.id)
-      ) {
-        tradeShipCapturedState.notifiedCapturedShips.add(unitUpdate.id);
-
-        if (now - tradeShipCapturedState.lastSoundTime >= tradeShipCapturedState.soundCooldown) {
-          if (isSoundEnabled("tradeShipCaptured")) {
-            SOUNDS.tradeShipCaptured();
-            tradeShipCapturedState.lastSoundTime = now;
-          }
-        }
-      }
-
-      if (unitUpdate.ownerID === mySmallID) {
-        tradeShipCapturedState.trackedTradeShips.add(unitUpdate.id);
-        tradeShipCapturedState.notifiedCapturedShips.delete(unitUpdate.id);
-      } else {
-        tradeShipCapturedState.trackedTradeShips.delete(unitUpdate.id);
-      }
+      if (!unit.isActive || unit.ownerID === id) tradeShipCapturedState.notifiedCapturedShips.delete(unit.id);
     }
   }
 
-  const warshipCombatState = {
-    notifiedWarships: new Set(),
-    lastSoundTime: 0,
-    soundCooldown: 1000,
-  };
+  const warshipCombatState = { notifiedWarships: new Set() };
 
   function handleWarshipCombatNotifications(game, updates) {
-    const myPlayer = game?.myPlayer?.();
-    if (!myPlayer?.isAlive?.()) {
-      warshipCombatState.notifiedWarships.clear();
-      return;
-    }
-
-    const mySmallID = myPlayer.smallID?.();
-    if (mySmallID === undefined) return;
-
-    const now = Date.now();
-
-    const unitUpdates = updates?.[GameUpdateType.Unit];
-    if (!unitUpdates?.length) return;
-
-    for (const unitUpdate of unitUpdates) {
-      if (unitUpdate.unitType !== UnitType.Warship) continue;
-      if (unitUpdate.ownerID !== mySmallID) continue;
-      if (!unitUpdate.isActive) {
-        warshipCombatState.notifiedWarships.delete(unitUpdate.id);
+    const id = game.myPlayer().smallID();
+    const units = updates?.[GameUpdateType.Unit] ?? [];
+    for (const unit of units) {
+      if (unit.unitType !== UnitType.Warship) continue;
+      if (!unit.isActive || unit.ownerID !== id) {
+        warshipCombatState.notifiedWarships.delete(unit.id);
         continue;
       }
-
-      // Only trigger for actual warship-vs-warship combat.
-      // `targetUnitId` can point at any unit type; verify the target is an active Warship.
-      const targetUnitId = unitUpdate.targetUnitId;
-      let isTargetWarship = false;
-      if (targetUnitId !== undefined) {
-        try {
-          const targetUnit = game?.unit?.(targetUnitId);
-          const targetActive =
-            (typeof targetUnit?.isActive === "function" ? targetUnit.isActive() : targetUnit?.data?.isActive) ?? true;
-          const targetType =
-            (typeof targetUnit?.type === "function" ? targetUnit.type() : targetUnit?.data?.unitType) ?? undefined;
-
-          isTargetWarship = targetActive && targetType === UnitType.Warship;
-        } catch (_) {
-          isTargetWarship = false;
+      // isInCombat also covers firing on transports and pursuing trade ships.
+      let target;
+      if (unit.targetUnitId != null) {
+        target = units.find((u) => u.id === unit.targetUnitId);
+        if (!target) {
+          const view = game.unit?.(unit.targetUnitId);
+          if (view) target = { unitType: view.type?.(), ownerID: view.owner?.()?.smallID?.() };
         }
       }
+      // A warship sunk this tick still counts as a combat target.
+      const combat = target?.unitType === UnitType.Warship && target.ownerID != null && target.ownerID !== id;
+      if (combat && !warshipCombatState.notifiedWarships.has(unit.id)) {
+        warshipCombatState.notifiedWarships.add(unit.id);
+        requestSound("warshipCombat", 1000);
+      } else if (!combat) warshipCombatState.notifiedWarships.delete(unit.id);
+    }
+  }
 
-      const isInWarshipCombat = targetUnitId !== undefined && isTargetWarship;
-      const wasNotified = warshipCombatState.notifiedWarships.has(unitUpdate.id);
+  // Match GameRightSidebar's timer so the last note starts with one second left.
+  const MATCH_COUNTDOWN_SECONDS = 5;
+  const matchCountdownState = { lastSecond: null, over: false };
 
-      if (isInWarshipCombat && !wasNotified) {
-        warshipCombatState.notifiedWarships.add(unitUpdate.id);
+  function handleMatchCountdownNotifications(game, updates) {
+    if ((updates?.[GameUpdateType.Win] ?? []).length) matchCountdownState.over = true;
+    if (matchCountdownState.over) return;
+    const minutes = game.config?.()?.gameConfig?.()?.maxTimerValue;
+    const elapsed = game.elapsedGameSeconds?.();
+    if (!Number.isFinite(minutes) || minutes <= 0 || !Number.isFinite(elapsed)) return;
+    const remaining = minutes * 60 - Math.floor(elapsed);
+    if (remaining < 1 || remaining > MATCH_COUNTDOWN_SECONDS) return;
+    if (remaining === matchCountdownState.lastSecond) return;
+    matchCountdownState.lastSecond = remaining;
+    requestSound("matchCountdown", 300, 500, remaining);
+  }
 
-        if (now - warshipCombatState.lastSoundTime >= warshipCombatState.soundCooldown) {
-          if (isSoundEnabled("warshipCombat")) {
-            SOUNDS.warshipCombat();
-            warshipCombatState.lastSoundTime = now;
-          }
+  // An ally outside our team can break the alliance.
+  function isHumanRival(me, player) {
+    return player.type?.() === PlayerType.Human && Boolean(player.isAlive?.()) && !player.isDisconnected?.() &&
+      player.smallID() !== me.smallID() && !me.isOnSameTeam?.(player);
+  }
+
+  const enemyMissileSiloState = { lastMaxLevels: null, lastCounts: new Map() };
+
+  function handleEnemyMissileSiloNotifications(game) {
+    const me = game.myPlayer();
+    const counts = new Map();
+    let maxLevels = 0;
+    // A returning rival can set the lead without building a silo.
+    let priorLead = enemyMissileSiloState.lastMaxLevels ?? 0;
+    for (const player of game.players?.() ?? []) {
+      if (!isHumanRival(me, player)) continue;
+      const count = (player.units?.(UnitType.MissileSilo) ?? [])
+        .filter((u) => u.isActive?.() !== false)
+        .reduce((total, u) => total + (u.isUnderConstruction?.() ? 1 : (u.level?.() ?? 1)), 0);
+      const id = player.smallID();
+      counts.set(id, count);
+      maxLevels = Math.max(maxLevels, count);
+      priorLead = Math.max(priorLead, Math.min(count, enemyMissileSiloState.lastCounts.get(id) ?? count));
+    }
+    if (enemyMissileSiloState.lastMaxLevels !== null && maxLevels > priorLead) {
+      requestSound("enemyMissileSiloIncrease", 2000);
+    }
+    enemyMissileSiloState.lastMaxLevels = maxLevels;
+    enemyMissileSiloState.lastCounts = counts;
+  }
+
+  // Recheck unannounced weak players because land borders can move.
+  const WEAK_NEIGHBOR_RATIO = 0.15;
+  const WEAK_NEIGHBOR_RECOVERED_RATIO = 0.2;
+  const WEAK_NEIGHBOR_RECHECK_MS = 5000;
+  const weakNeighborState = { weak: new Map(), heard: new Set() };
+  const borderAlertHeard = {
+    weakNeighbor: (ids) => ids.forEach((id) => weakNeighborState.heard.add(id)),
+  };
+
+  function handleWeakNeighborNotifications(game) {
+    const me = game.myPlayer();
+    const config = game.config?.();
+    const now = Date.now();
+    const weak = new Map();
+    for (const player of game.players?.() ?? []) {
+      const type = player.type?.();
+      const id = player.smallID();
+      if ((type !== PlayerType.Human && type !== PlayerType.Nation) || id === me.smallID() ||
+        !player.isAlive?.() || me.isFriendly?.(player)) continue;
+      const troops = player.troops?.();
+      const max = config?.maxTroops?.(player);
+      if (!Number.isFinite(troops) || !Number.isFinite(max) || max <= 0) continue;
+      const wasWeak = weakNeighborState.weak.has(id);
+      if (troops / max > (wasWeak ? WEAK_NEIGHBOR_RECOVERED_RATIO : WEAK_NEIGHBOR_RATIO)) continue;
+      let askedAt = weakNeighborState.weak.get(id) ?? -Infinity;
+      if (resyncing) weakNeighborState.heard.add(id);
+      if (!weakNeighborState.heard.has(id) && now - askedAt >= WEAK_NEIGHBOR_RECHECK_MS) {
+        queueBorderAlert("weakNeighbor", id);
+        askedAt = now;
+      }
+      weak.set(id, askedAt);
+    }
+    weakNeighborState.weak = weak;
+    for (const id of weakNeighborState.heard) if (!weak.has(id)) weakNeighborState.heard.delete(id);
+  }
+
+  const doomsdayState = { lastLevel: 0 };
+
+  function handleDoomsdayNotifications(game) {
+    const me = game.myPlayer();
+    const flagged = Boolean(me.inDoomsdayClock?.());
+    const warnSeconds = game.config?.()?.doomsdayClockConfig?.()?.warnSeconds;
+    const ticks = me.doomsdayClockTicks?.();
+    const draining = flagged && Number.isFinite(warnSeconds) && Number.isFinite(ticks) &&
+      Math.floor(ticks / 10) >= warnSeconds;
+    const level = draining ? 2 : flagged ? 1 : 0;
+    if (level < 2) pendingSounds.delete("doomsdayDecay");
+    if (level !== 1) pendingSounds.delete("doomsdayWarning");
+    if (level > doomsdayState.lastLevel) requestSound(level === 2 ? "doomsdayDecay" : "doomsdayWarning", 5000);
+    doomsdayState.lastLevel = level;
+  }
+
+  // Each MIRV launch raises the standard price. Our quote can be zero with infinite gold.
+  const NUKE_PRICE_REFRESH_MS = 5000;
+  const NUKE_PRICE_SOUNDS = ["canAffordHydrogen", "canAffordMirv", "rivalMirvSoon", "rivalMirvReady"];
+  const nukePriceState = { prices: new Map(), request: null, nextAt: 0 };
+
+  async function refreshNukePrices(game) {
+    const state = nukePriceState;
+    const me = game.myPlayer();
+    const now = Date.now();
+    if (state.request || now < state.nextAt || typeof me.buildables !== "function" ||
+      !NUKE_PRICE_SOUNDS.some(isSoundEnabled)) return;
+    const request = {};
+    state.request = request;
+    state.nextAt = now + NUKE_PRICE_REFRESH_MS;
+    try {
+      const units = await me.buildables(undefined, [UnitType.HydrogenBomb, UnitType.MIRV]);
+      if (state.request !== request || game !== activeGame) return;
+      for (const unit of units ?? []) {
+        const price = Number(unit?.cost);
+        if (Number.isFinite(price)) state.prices.set(unit.type, price);
+      }
+    } catch (error) {
+      if (state.request === request && !failedHandlers.has(refreshNukePrices)) {
+        failedHandlers.add(refreshNukePrices);
+        console.warn("[OpenFront Audio] Could not read nuke prices", error);
+      }
+    } finally {
+      if (state.request === request) state.request = null;
+    }
+  }
+
+  function nukePrice(game, type) {
+    if (game.config?.()?.isUnitDisabled?.(type)) return null;
+    const price = nukePriceState.prices.get(type);
+    return price > 0 ? price : null;
+  }
+
+  // Avoid repeat alerts when gold fluctuates around a threshold.
+  const GOLD_REARM_RATIO = 0.9;
+  const CAN_AFFORD_SOUNDS = [[UnitType.HydrogenBomb, "canAffordHydrogen"], [UnitType.MIRV, "canAffordMirv"]];
+  const canAffordState = { reached: new Map() };
+
+  function handleCanAffordNotifications(game) {
+    const gold = Number(game.myPlayer().gold?.());
+    if (!Number.isFinite(gold)) return;
+    for (const [type, sound] of CAN_AFFORD_SOUNDS) {
+      const price = nukePrice(game, type);
+      if (price === null) {
+        canAffordState.reached.delete(type);
+        continue;
+      }
+      const was = canAffordState.reached.get(type);
+      const reached = gold >= (was ? price * GOLD_REARM_RATIO : price);
+      // The first balance with a valid quote sets the baseline.
+      if (was === false && reached) requestSound(sound, 2000);
+      canAffordState.reached.set(type, reached);
+    }
+  }
+
+  const rivalMirvState = { levels: null };
+
+  function handleRivalMirvNotifications(game) {
+    const price = nukePrice(game, UnitType.MIRV);
+    if (price === null) {
+      rivalMirvState.levels = null;
+      return;
+    }
+    const me = game.myPlayer();
+    const soon = panelState.rivalMirvSoonPercent / 100;
+    const levels = new Map();
+    let rose = 0;
+    for (const player of game.players?.() ?? []) {
+      if (!isHumanRival(me, player)) continue;
+      const ratio = Number(player.gold?.()) / price;
+      if (!Number.isFinite(ratio)) continue;
+      const id = player.smallID();
+      // New and returning rivals establish a silent baseline.
+      const last = rivalMirvState.levels?.get(id);
+      let level = ratio >= 1 ? 2 : ratio >= soon ? 1 : 0;
+      if (last > level && ratio >= (last === 2 ? 1 : soon) * GOLD_REARM_RATIO) level = last;
+      levels.set(id, level);
+      if (level > last) rose = Math.max(rose, level);
+    }
+    rivalMirvState.levels = levels;
+    if (rose === 2) requestSound("rivalMirvReady", 5000);
+    else if (rose === 1) requestSound("rivalMirvSoon", 5000);
+  }
+
+  // Throttle scans because PlayerView.units() filters each owner's units.
+  const POPULATION_SCAN_MS = 1000;
+  const populationScanState = { nextAt: new Map(), all: new Set(), resync: new Set() };
+
+  function throttledPopulationScan(handler) {
+    populationScanState.all.add(handler);
+    // Keep the handler's name for failure logging.
+    return {
+      [handler.name](game, updates) {
+        const now = Date.now();
+        const resync = populationScanState.resync.delete(handler);
+        if (!resync && now < (populationScanState.nextAt.get(handler) ?? 0)) return;
+        populationScanState.nextAt.set(handler, now + POPULATION_SCAN_MS);
+        resyncing = resync;
+        try {
+          handler(game, updates);
+        } finally {
+          resyncing = false;
         }
-      } else if (!isInWarshipCombat && wasNotified) {
-        warshipCombatState.notifiedWarships.delete(unitUpdate.id);
+      },
+    }[handler.name];
+  }
+
+  const notificationHandlers = [
+    handleIncomingThreats,
+    handleLandAttackNotifications,
+    handleDisplayEventNotifications,
+    handleTargetNotifications,
+    handleDonationNotifications,
+    handleEmbargoNotifications,
+    handleChatNotifications,
+    handleAllianceRequestNotifications,
+    handleTroopCapacityNotifications,
+    handleAllianceExpiringNotifications,
+    handleAllianceEndedNotifications,
+    handleBetrayalNotifications,
+    handleBoatArrivalNotifications,
+    throttledPopulationScan(handleDisconnectedNotifications),
+    handleTradeShipCapturedNotifications,
+    handleWarshipCombatNotifications,
+    handleMatchCountdownNotifications,
+    throttledPopulationScan(handleEnemyMissileSiloNotifications),
+    throttledPopulationScan(handleWeakNeighborNotifications),
+    handleDoomsdayNotifications,
+    refreshNukePrices,
+    handleCanAffordNotifications,
+    throttledPopulationScan(handleRivalMirvNotifications),
+  ];
+
+  let activeGame = null;
+  let restoreGameUpdate = null;
+  let destroyed = false;
+  let statusText = "Waiting for game…";
+  const failedHandlers = new Set();
+
+  function setStatus(message) {
+    statusText = message;
+    const status = document.getElementById("ofio-audio-status");
+    if (status && status.textContent !== message) status.textContent = message;
+  }
+
+  function resetNotificationState() {
+    pendingSounds.clear();
+    lastSoundTimes.clear();
+    threatState.processedUnitIds.clear();
+    landAttackState.seen.clear();
+    landAttackState.frameTick = null;
+    landAttackState.ourAttackTicks.clear();
+    landAttackState.heavyAttackers.clear();
+    embargoState.announced.clear();
+    spawnReminderState.done = false;
+    weakNeighborState.weak.clear();
+    weakNeighborState.heard.clear();
+    borderAlertState.pending.clear();
+    borderAlertState.request = null;
+    borderAlertState.nextQueryAt = 0;
+    troopCapacityState.lastLevel = 0;
+    allianceExpiringState.notifiedExpiries.clear();
+    disconnectedState.notifiedDisconnected.clear();
+    tradeShipCapturedState.notifiedCapturedShips.clear();
+    warshipCombatState.notifiedWarships.clear();
+    matchCountdownState.lastSecond = null;
+    matchCountdownState.over = false;
+    enemyMissileSiloState.lastMaxLevels = null;
+    enemyMissileSiloState.lastCounts.clear();
+    doomsdayState.lastLevel = 0;
+    nukePriceState.prices.clear();
+    nukePriceState.request = null;
+    nukePriceState.nextAt = 0;
+    canAffordState.reached.clear();
+    rivalMirvState.levels = null;
+    populationScanState.nextAt.clear();
+    populationScanState.resync.clear();
+    failedHandlers.clear();
+  }
+
+  function runHandler(handler, game, updates) {
+    try {
+      handler(game, updates);
+    } catch (error) {
+      if (!failedHandlers.has(handler)) {
+        failedHandlers.add(handler);
+        console.warn("[OpenFront Audio]", handler.name, error);
       }
     }
   }
 
-  function waitForElement(selector) {
-    return new Promise((resolve) => {
-      const el = document.querySelector(selector);
-      if (el) {
-        resolve(el);
-        return;
-      }
-
-      const observer = new MutationObserver((_, obs) => {
-        const found = document.querySelector(selector);
-        if (found) {
-          obs.disconnect();
-          resolve(found);
-        }
-      });
-
-      observer.observe(document.body, { childList: true, subtree: true });
-    });
-  }
-
-  function waitForGame(controlPanel) {
-    return new Promise((resolve) => {
-      if (controlPanel.game) {
-        resolve(controlPanel.game);
-        return;
-      }
-
-      const check = setInterval(() => {
-        if (controlPanel.game) {
-          clearInterval(check);
-          resolve(controlPanel.game);
-        }
-      }, 50);
-    });
+  function findGame() {
+    const game = document.querySelector("control-panel")?.game;
+    return typeof game?.update === "function" && typeof game.myPlayer === "function" ? game : null;
   }
 
   function hookGameUpdates(game) {
-    const proto = Object.getPrototypeOf(game);
-    if (!proto?.update || proto[HOOK_FLAG]) return;
-
-    const originalUpdate = proto.update;
-    proto.update = function (viewData, ...rest) {
+    const hadOwnUpdate = Object.prototype.hasOwnProperty.call(game, "update");
+    const originalUpdate = game.update;
+    const wrappedUpdate = function (viewData, ...rest) {
       const result = originalUpdate.call(this, viewData, ...rest);
-      try {
-        const updates = viewData?.updates;
-        handleIncomingThreats(this, updates);
-        handleChatNotifications(this, updates);
-        handleAllianceRequestNotifications(this, updates);
-        handleTroopCapacityNotifications(this);
-        handleAllianceExpiringNotifications(this);
-        handleAllianceEndedNotifications(this, updates);
-        handleBetrayalNotifications(this, updates);
-        handleBoatArrivalNotifications(this, updates);
-        handleAllyDisconnectedNotifications(this);
-        handleTradeShipCapturedNotifications(this, updates);
-        handleWarshipCombatNotifications(this, updates);
-      } catch (_) {}
+      runHandler(handleSpawnReminder, this, viewData?.updates);
+      if (!canNotify(this)) {
+        if (this === activeGame && isCatchingUp(this)) {
+          for (const handler of populationScanState.all) populationScanState.resync.add(handler);
+        }
+        flushSounds();
+        void checkBorderAlerts(this);
+        return result;
+      }
+      for (const handler of notificationHandlers) runHandler(handler, this, viewData?.updates);
+      void checkBorderAlerts(this);
+      flushSounds();
       return result;
     };
+    game.update = wrappedUpdate;
+    restoreGameUpdate = () => {
+      if (game.update !== wrappedUpdate) return;
+      if (hadOwnUpdate) game.update = originalUpdate;
+      else delete game.update;
+    };
+  }
 
-    Object.defineProperty(proto, HOOK_FLAG, { value: true, configurable: true });
+  function gameStatus(game) {
+    if (!game) return "Waiting for game…";
+    if (isReplay(game)) return "Replay · alerts paused";
+    if (game.inSpawnPhase?.()) {
+      return audioContext?.state !== "running" ? "Spawn phase · click or press a key to enable audio" :
+        "Spawn phase · alerts start when it ends";
+    }
+    if (!game.myPlayer?.()?.isAlive?.()) return "Spectating · alerts paused";
+    if (isCatchingUp(game)) return "Catching up · alerts paused";
+    if (audioContext?.state !== "running") return "Game connected · click or press a key to enable audio";
+    return "Game connected";
+  }
+
+  let filterTarget = null;
+  let releaseFilter = null;
+
+  function syncGameEffectFilter(game) {
+    // FrontPilot plays effects through SoundManager directly, bypassing the event bus.
+    const runner = pageWindow.OpenFrontAPI;
+    const mixer = game && runner?.gameView === game ? runner.soundManager?.mixer : null;
+    const panel = document.querySelector("control-panel");
+    const bus = game && panel?.game === game ? panel.eventBus : null;
+    const useMixer = typeof mixer?.play === "function";
+    const target = panelState.filterGameEffects && game ? (useMixer ? mixer : bus) : null;
+    if (target === filterTarget) return;
+    releaseFilter?.();
+    filterTarget = null;
+    releaseFilter = null;
+    const method = useMixer ? "play" : "emit";
+    if (typeof target?.[method] !== "function") return;
+    const original = target[method];
+    const own = Object.hasOwn(target, method);
+    let active = true;
+    function filtered(...args) {
+      const cue = useMixer ? args[0] : args[0]?.effect;
+      if (active && gameEffects.has(cue) && !panelState.selectedGameEffects.has(cue)) return;
+      return original.apply(this, args);
+    }
+    target[method] = filtered;
+    filterTarget = target;
+    releaseFilter = () => {
+      active = false;
+      if (target[method] !== filtered) return;
+      if (own) target[method] = original;
+      else delete target[method];
+    };
+  }
+
+  function refreshGame() {
+    if (destroyed) return;
+    const game = findGame();
+    if (game !== activeGame) {
+      restoreGameUpdate?.();
+      restoreGameUpdate = null;
+      resetNotificationState();
+      activeGame = game;
+      if (game) hookGameUpdates(game);
+    }
+    syncGameEffectFilter(game);
+    void checkBorderAlerts(game);
+    flushSounds();
+    let status;
+    try {
+      status = gameStatus(game);
+    } catch (_) {
+      status = "Game connected";
+    }
+    setStatus(status);
+  }
+
+  let gamePreview;
+  function previewGameEffect(key) {
+    const path = `sounds/effects/${key}.mp3`;
+    const config = pageWindow.BOOTSTRAP_CONFIG;
+    const asset = config?.assetManifest?.[path];
+    gamePreview ??= new Audio();
+    gamePreview.src = asset ? (config.cdnBase || "").replace(/\/+$/, "") + asset : "/" + path;
+    gamePreview.volume = panelState.volume / 100;
+    void gamePreview.play().catch(error => {
+      if (error.name !== "AbortError") console.warn("[OpenFront Audio] Preview failed", key, error);
+    });
   }
 
   function createPanel() {
@@ -1244,8 +1788,38 @@
 
     const generateSoundToggles = () => {
       const tooltipBySoundKey = {
+        mirv: "Plays alongside the game's own nuke warning sound effect.",
+        nuke: "Plays alongside the game's own nuke warning sound effect.",
+        hydrogenBomb: "Plays alongside the game's own nuke warning sound effect.",
+        navalInvasion: "A transport ship is heading for your land. Boats sent by tribes are silent.",
+        landAttack: "New attacks with at least 20% of your troop count can sound even with the visual frame off. Regular alerts wait 15 seconds after a qualifying attack or betrayal and skip players you recently attacked. Heavy attacks (your troop count or more) sound twice. Each attacker's first heavy attack skips both waits. Another can sound when both waits clear, or sooner if all their attacks on you ended in between. Tribes are silent.",
+        allyTargetRequest: "A teammate or ally marked a player to attack.",
+        allianceRenewRequest: "Your ally clicked Renew and is waiting for you. Nations and tribes are silent.",
+        boatSunk: "Your transport ship was destroyed at sea: three bubbles, sinking. Landed and recalled ships are silent.",
+        warshipDestroyed: "Your warship was destroyed: five bubbles, sinking.",
+        targeted: "A player marked you as a target: a radar ping and its echo.",
+        rivalMirvSoon: "A connected human who is not your teammate (allies included) has gold at the share of the current MIRV price set here, 50 to 95%: a faint echo of the MIRV alarm. Once per rival, until their gold falls below 90% of that amount.",
+        rivalMirvReady: "A connected human who is not your teammate (allies included) has enough gold for a MIRV at its current price, which rises with every MIRV launched. Gold only: they may have no silo. Rivals who already had the gold when you joined are silent.",
+        canAffordHydrogen: "Your gold reached the price of a hydrogen bomb: a two-note fanfare. Repeats only after your gold falls below 90% of the price.",
+        canAffordMirv: "Your gold reached the current price of a MIRV, which rises with every MIRV launched: a four-note fanfare. Repeats only after your gold falls below 90% of the price.",
+        doomsdayWarning: "Doomsday Clock games: your side fell below the required share of the map and the countdown to decay started (tick-tock).",
+        doomsdayDecay: "Doomsday Clock games: the countdown ran out and your troops are draining (a deep bell).",
+        donationReceived: "A player sent you troops or gold; gold plays an octave higher. Nations are silent.",
+        embargo: "A human player stopped trading with you. Nations are silent, and so is the automatic embargo from a player you are attacking.",
+        embargoLifted: "A human player who embargoed you trades with you again (the embargo sound in reverse). Nations are silent, and so is the end of the automatic embargo from a player you attacked.",
+        weakNeighbor: "A human or Nation sharing a land border with you is at or below 15% of their max troops. Once per player, until they recover above 20%.",
+        spawnReminder: "Three seconds before the spawn phase ends, if you have not chosen a spawn. Not in singleplayer or random-spawn games.",
+        matchCountdown: "In a match with a time limit, a falling note at 5, 4, 3 and 2 seconds before time runs out, then a low octave on the last second. Preview plays the whole countdown.",
+        enemyMissileSiloIncrease: "Alerts only when a connected human who is not your teammate (allies included) builds past the highest total silo levels among those players. Counts each silo's level, and one per silo under construction; smaller totals, ties and reconnects are silent.",
+        chat: "Directed quick chat and emoji from other players. Nations are silent.",
+        allianceRequest: "Incoming alliance requests. Requests from Nations are silent.",
+        allianceExpiringSoon: "The Alliance Request knock with a quieter echo, when an alliance is about to expire.",
+        betrayed: "Alerts when another player betrays you. Your own betrayals are silent.",
+        neighborBetrayal: "A shorter alert when a player sharing a land border with you betrays someone else.",
+        neighborDisconnected: "Alerts when a player sharing a land border with you disconnects. Teammates and allies use Ally Disconnected instead.",
+        boatArrival: "Your transport ship landed. Sunk and recalled ships are silent.",
         troopCapacityWarning:
-          "Notifies when troop capacity reaches 64%. At this threshold, your troop income rate begins to decrease, making it an optimal time to expand territory or launch attacks.",
+          "Notifies when troop capacity reaches 65%. At this threshold, your troop income rate begins to decrease, making it an optimal time to expand territory or launch attacks.",
         troopCapacityCritical:
           "Notifies when troop capacity reaches 82%. At this threshold, your troop income rate is severely reduced, indicating you should expand territory or attack to avoid wasting potential troop growth.",
       };
@@ -1258,13 +1832,17 @@
             .map((sound) => {
               const tooltip = tooltipBySoundKey[sound.key];
               const tooltipAttr = tooltip ? ` title="${tooltip}"` : "";
+              const control = sound.key !== "rivalMirvSoon" ? "" : `
+              <input type="number" class="ofio-audio-percent" id="ofio-rival-mirv-percent" min="${RIVAL_MIRV_SOON_PERCENT.min}" max="${RIVAL_MIRV_SOON_PERCENT.max}" step="5" value="${panelState.rivalMirvSoonPercent}" title="Share of the MIRV price that sounds this alert" aria-label="Share of the MIRV price, in percent" /><span class="ofio-audio-percent-sign">%</span>`;
               return `
             <div class="ofio-audio-sound-row">
               <label class="ofio-audio-toggle-label"${tooltipAttr}>
                 <input type="checkbox" class="ofio-audio-sound-toggle" data-sound="${sound.key}" ${panelState.sounds[sound.key] ? "checked" : ""} />
                 <span>${sound.label}</span>
-              </label>
-              <button type="button" class="ofio-audio-preview-btn" data-sound="${sound.key}" title="Preview">▶</button>
+              </label>${control}
+              ${sound.variants ? sound.variants.map(([variant, name]) =>
+                `<button type="button" class="ofio-audio-preview-btn" data-sound="${sound.key}" data-variant="${variant}" title="Preview: ${name}">▶ ${name}</button>`).join("") :
+                `<button type="button" class="ofio-audio-preview-btn" data-sound="${sound.key}" title="Preview">▶</button>`}
             </div>
           `;
             })
@@ -1279,7 +1857,7 @@
         #ofio-audio-panel {
           position: fixed;
           top: 64px;
-          right: 16px;
+          right: 4px;
           background: rgba(31, 41, 55, 0.8);
           border-radius: 8px;
           padding: 8px 12px 8px 18px;
@@ -1294,6 +1872,9 @@
           box-sizing: border-box;
           min-width: 180px;
         }
+        #ofio-audio-panel .ofio-audio-status {
+          contain: inline-size;
+        }
         #ofio-audio-panel.ofio-dragging {
           user-select: none;
           cursor: grabbing;
@@ -1303,6 +1884,7 @@
           padding: 8px 12px 8px 18px;
         }
         #ofio-audio-panel.ofio-minimized .ofio-audio-header,
+        #ofio-audio-panel.ofio-minimized .ofio-audio-status,
         #ofio-audio-panel.ofio-minimized .ofio-audio-settings {
           display: none !important;
         }
@@ -1485,6 +2067,20 @@
         #ofio-audio-panel .ofio-audio-toggle-label span {
           font-size: 12px;
         }
+        #ofio-audio-panel .ofio-audio-percent {
+          width: 42px;
+          padding: 1px 2px 1px 4px;
+          border: 1px solid #4b5563;
+          border-radius: 4px;
+          background: #374151;
+          color: #e5e7eb;
+          font-size: 11px;
+        }
+        #ofio-audio-panel .ofio-audio-percent-sign {
+          margin-left: -5px;
+          font-size: 11px;
+          color: #9ca3af;
+        }
         #ofio-audio-panel .ofio-audio-preview-btn {
           padding: 2px 6px;
           border: 1px solid #4b5563;
@@ -1512,11 +2108,23 @@
           <button type="button" class="ofio-audio-btn" id="ofio-audio-settings-toggle" title="Settings">⚙</button>
         </div>
       </div>
+      <div class="ofio-audio-status" id="ofio-audio-status" style="font-size:11px;color:#9ca3af" role="status">${statusText}</div>
       <div class="ofio-audio-settings" id="ofio-audio-settings">
         <div class="ofio-audio-volume">
           <span>🔉</span>
           <input type="range" id="ofio-audio-volume" min="0" max="100" value="${panelState.volume}" />
           <span class="ofio-audio-volume-value" id="ofio-audio-volume-value">${panelState.volume}%</span>
+        </div>
+        <div class="ofio-audio-category">
+          <div class="ofio-audio-category-title">Built-in Sound Effects</div>
+          <label class="ofio-audio-toggle-label"><input type="checkbox" id="ofio-filter-game-effects" ${panelState.filterGameEffects ? "checked" : ""}>Play selected game effects only</label>
+          <details><summary>Choose effects</summary>
+            <p>Set Master Volume and Sound Effects above zero in OpenFront to hear your choices.</p>
+            ${[...gameEffects].map(([key, label]) => `<div class="ofio-audio-sound-row">
+              <label class="ofio-audio-toggle-label"><input type="checkbox" data-game-effect="${key}" ${panelState.selectedGameEffects.has(key) ? "checked" : ""}>${label}</label>
+              <button type="button" class="ofio-audio-preview-btn" data-preview-effect="${key}" title="Preview ${label}" aria-label="Preview ${label}">▶</button>
+            </div>`).join("")}
+          </details>
         </div>
         ${generateSoundToggles()}
       </div>
@@ -1650,6 +2258,20 @@
       saveSettings();
     });
 
+    panel.querySelector("#ofio-filter-game-effects").addEventListener("change", (event) => {
+      panelState.filterGameEffects = event.target.checked;
+      syncGameEffectFilter(findGame());
+      saveSettings();
+    });
+    panel.querySelectorAll("[data-game-effect]").forEach((input) => {
+      input.addEventListener("change", () => {
+        const key = input.dataset.gameEffect;
+        if (input.checked) panelState.selectedGameEffects.add(key);
+        else panelState.selectedGameEffects.delete(key);
+        saveSettings();
+      });
+    });
+
     panel.querySelectorAll(".ofio-audio-sound-toggle").forEach((toggle) => {
       toggle.addEventListener("change", (e) => {
         const soundKey = e.target.dataset.sound;
@@ -1660,27 +2282,70 @@
       });
     });
 
+    panel.querySelector("#ofio-rival-mirv-percent")?.addEventListener("change", (event) => {
+      panelState.rivalMirvSoonPercent = clampRivalMirvSoonPercent(event.target.value);
+      event.target.value = panelState.rivalMirvSoonPercent;
+      saveSettings();
+    });
+
     panel.querySelectorAll(".ofio-audio-preview-btn").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        const soundKey = e.target.dataset.sound;
+      btn.addEventListener("click", () => {
+        if (btn.dataset.previewEffect) return previewGameEffect(btn.dataset.previewEffect);
+        const soundKey = btn.dataset.sound;
         if (soundKey && SOUNDS[soundKey]) {
-          SOUNDS[soundKey]();
+          SOUNDS[soundKey](btn.dataset.variant);
         }
       });
     });
   }
 
-  async function init() {
+  function unlockAudio() {
     try {
-      loadSettings();
-      registerMenuCommand();
-      const controlPanel = await waitForElement("control-panel");
-      const game = await waitForGame(controlPanel);
-      hookGameUpdates(game);
-      createPanel();
-      applyPanelVisibility();
+      const context = getAudioContext();
+      if (context.state !== "running") void context.resume().then(flushSounds).catch(() => {});
     } catch (_) {}
   }
 
-  init();
+  let gamePoll;
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    gamePreview?.pause();
+    syncGameEffectFilter(null);
+    resetNotificationState();
+    clearInterval(gamePoll);
+    restoreGameUpdate?.();
+    restoreGameUpdate = null;
+    activeGame = null;
+    document.removeEventListener("pointerdown", unlockAudio, true);
+    document.removeEventListener("keydown", unlockAudio, true);
+    if (menuCommandId !== null && typeof GM_unregisterMenuCommand === "function") {
+      try {
+        GM_unregisterMenuCommand(menuCommandId);
+      } catch (_) {}
+    }
+    document.getElementById("ofio-audio-panel")?.remove();
+    if (audioContext) void audioContext.close().catch(() => {});
+    delete pageWindow.OpenFrontAudioNotifications;
+  }
+
+  loadSettings();
+  createPanel();
+  applyPanelVisibility();
+  registerMenuCommand();
+  document.addEventListener("pointerdown", unlockAudio, true);
+  document.addEventListener("keydown", unlockAudio, true);
+  pageWindow.OpenFrontAudioNotifications = {
+    status: () => ({
+      connected: !!activeGame,
+      gameID: activeGame?.gameID?.() ?? null,
+      message: statusText,
+      enabled: panelState.enabled,
+      volume: panelState.volume,
+      audioState: audioContext?.state ?? "locked",
+    }),
+    destroy,
+  };
+  gamePoll = setInterval(refreshGame, 250);
+  refreshGame();
 })();

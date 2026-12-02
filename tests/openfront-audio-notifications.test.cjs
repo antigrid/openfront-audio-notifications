@@ -1,0 +1,1059 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { JSDOM } = require("jsdom");
+
+const source = fs.readFileSync(path.join(__dirname, "../openfront-audio-notifications.user.js"), "utf8");
+const code = source.replace("  loadSettings();\n  createPanel();", `
+  window.__audioTest = { SOUNDS, GameUpdateType, UnitType, MessageType, PlayerType };
+  loadSettings();
+  createPanel();`);
+assert.notEqual(code, source, "test hook must be injected");
+
+const flushAsync = () => new Promise((resolve) => setImmediate(resolve));
+
+// Default troop counts avoid triggering capacity and weak-neighbor alerts.
+function player(id, smallID, options = {}) {
+  return {
+    data: {
+      id, smallID, type: "HUMAN", alive: true, spawned: true, troops: 50, alliances: [], units: [],
+      incomingAttacks: [], outgoingAttacks: [], gold: 0, prices: { "Hydrogen Bomb": 5_000_000, MIRV: 25_000_000 },
+      priceQueries: 0, ...options,
+    },
+    gold() { return BigInt(this.data.gold); },
+    inDoomsdayClock() { return this.data.doomsdayTicks !== undefined; },
+    doomsdayClockTicks() { return this.data.doomsdayTicks ?? 0; },
+    async buildables(tile, units) {
+      this.data.priceQueries++;
+      return units.map((type) => ({ type, cost: BigInt(this.data.prices[type]), canBuild: false }));
+    },
+    id() { return this.data.id; },
+    smallID() { return this.data.smallID; },
+    type() { return this.data.type; },
+    isAlive() { return this.data.alive; },
+    hasSpawned() { return this.data.spawned; },
+    troops() { return this.data.troops; },
+    incomingAttacks() { return this.data.incomingAttacks; },
+    outgoingAttacks() { return this.data.outgoingAttacks; },
+    alliances() { return this.data.alliances; },
+    isDisconnected() { return this.data.disconnected ?? false; },
+    isTraitor() { return this.data.traitor ?? false; },
+    isOnSameTeam(other) { return this.data.team !== undefined && this.data.team === other?.data.team; },
+    isFriendly(other) { return this.isOnSameTeam(other) || this.data.alliances.some((a) => a.other === other.id()); },
+    units(type) { return this.data.units.filter((u) => u.type() === type); },
+    async borderTiles() { return { borderTiles: new Set(this.data.borderTiles ?? []) }; },
+  };
+}
+
+function makeGame(players, options = {}) {
+  const units = new Map();
+  return {
+    tick: 1000, spawn: false, replay: false, catchingUp: false, nativeCalls: 0,
+    elapsed: 0, maxTimerValue: null, spawnTurns: 300, randomSpawn: false, spectator: false, gameType: "Public",
+    disabledUnits: [],
+    elapsedGameSeconds() { return this.elapsed; },
+    tileOwners: options.tileOwners ?? [],
+    myPlayer: () => players[0],
+    players: () => players,
+    player(id) {
+      const found = players.find((p) => p.id() === id);
+      if (!found) throw new Error(`player id ${id} not found`);
+      return found;
+    },
+    playerBySmallID(id) {
+      const found = players.find((p) => p.smallID() === id);
+      if (!found) throw new Error(`small id ${id} not found`);
+      return found;
+    },
+    unit: (id) => units.get(id),
+    ticks() { return this.tick; },
+    inSpawnPhase() { return this.spawn; },
+    isCatchingUp() { return this.catchingUp; },
+    gameID: () => "game-1",
+    isLand: () => true,
+    ownerID(tile) { return this.tileOwners[tile] ?? 0; },
+    neighbors: (tile) => [tile - 1, tile + 1],
+    config() {
+      const game = this;
+      return {
+        isReplay: () => game.replay,
+        allianceExtensionPromptOffset: () => 300,
+        maxTroops: () => 100,
+        numSpawnPhaseTurns: () => game.spawnTurns,
+        isRandomSpawn: () => game.randomSpawn,
+        isIntentionalSpectator: () => game.spectator,
+        isUnitDisabled: (type) => game.disabledUnits.includes(type),
+        doomsdayClockConfig: () => ({ enabled: true, warnSeconds: 30 }),
+        gameConfig: () => ({ maxTimerValue: game.maxTimerValue, gameType: game.gameType }),
+      };
+    },
+    update(data) {
+      this.nativeCalls++;
+      for (const u of data.updates?.[1] ?? []) {
+        units.set(u.id, { type: () => u.unitType, owner: () => players.find((p) => p.smallID() === u.ownerID) });
+      }
+      return "native-result";
+    },
+  };
+}
+
+function harness(t, { recordSounds = true, audioState = "running", savedSettings } = {}) {
+  const dom = new JSDOM("<control-panel></control-panel>", { url: "https://openfront.io/", runScripts: "outside-only" });
+  const w = dom.window;
+  let now = 100000;
+  w.Date.now = () => now;
+  const intervals = new Set();
+  w.setInterval = (callback) => { intervals.add(callback); return callback; };
+  w.clearInterval = (callback) => intervals.delete(callback);
+  const warnings = [];
+  w.console.warn = (...args) => warnings.push(args);
+  const tones = [];
+  const param = () => ({ setValueAtTime() {}, exponentialRampToValueAtTime() {} });
+  w.AudioContext = class {
+    constructor() { this.state = audioState; this.currentTime = 0; }
+    createOscillator() {
+      const tone = {};
+      return {
+        frequency: { ...param(), setValueAtTime(hz) { tone.hz = hz; } },
+        connect() {},
+        start(time) { tone.start = time; tones.push(tone); },
+        stop(time) { tone.stop = time; },
+      };
+    }
+    createGain() { return { gain: param(), connect() {} }; }
+    async resume() { this.state = "running"; }
+    async close() { this.state = "closed"; }
+  };
+  const me = player("me", 1, { borderTiles: [1] });
+  const enemy = player("enemy", 2);
+  const other = player("other", 3);
+  const players = [me, enemy, other];
+  // The enemy starts between us and the third player.
+  const game = makeGame(players, { tileOwners: [0, 1, 2, 3] });
+  const originalUpdate = game.update;
+  w.document.querySelector("control-panel").game = game;
+  if (savedSettings) w.localStorage.setItem("ofio-audio-notifications-settings", JSON.stringify(savedSettings));
+  w.eval(recordSounds ? code : source);
+  const api = w.__audioTest;
+  const heard = [];
+  if (recordSounds) for (const key of Object.keys(api.SOUNDS)) api.SOUNDS[key] = () => heard.push(key);
+  t.after(() => {
+    w.OpenFrontAudioNotifications?.destroy();
+    dom.window.close();
+  });
+  const h = {
+    w, api, game, me, enemy, other, players, tones, heard, warnings, originalUpdate,
+    advance: (ms) => { now += ms; },
+    update: (updates = {}) => game.update({ updates }),
+    poll: () => intervals.forEach((callback) => callback()),
+  };
+  // Establish alert baselines before injecting events.
+  h.update();
+  return h;
+}
+
+const incoming = (messageType, unitID, playerID = 1) => ({ type: 14, messageType, unitID, playerID });
+const unit = (id, unitType, rest = {}) => ({ type: 1, id, unitType, ownerID: 1, isActive: true, ...rest });
+const silo = (level = 1, underConstruction = false) => ({
+  type: () => "Missile Silo", level: () => level, isUnderConstruction: () => underConstruction, isActive: () => true,
+});
+
+function readEnum(file, name) {
+  const text = fs.readFileSync(file, "utf8");
+  const body = text.match(new RegExp(`export enum ${name} \\{([^}]*)\\}`))?.[1];
+  assert.ok(body, `${name} not found in ${file}`);
+  const values = {};
+  let next = 0;
+  for (const line of body.replace(/\/\/.*$/gm, "").split(",")) {
+    const match = line.trim().match(/^(\w+)(?:\s*=\s*(.+))?$/);
+    if (!match) continue;
+    if (match[2] === undefined) values[match[1]] = next++;
+    else if (/^\d+$/.test(match[2])) next = (values[match[1]] = Number(match[2])) + 1;
+    else values[match[1]] = JSON.parse(match[2]);
+  }
+  return values;
+}
+
+test("enum copies match the OpenFront engine source", (t) => {
+  const engineApi = path.join(__dirname, "../../../packages/engine-api/src/game");
+  if (!fs.existsSync(engineApi)) return t.skip("OpenFront checkout not found");
+  const h = harness(t);
+  const sources = {
+    GameUpdateType: path.join(engineApi, "GameUpdates.ts"),
+    UnitType: path.join(engineApi, "GameTypes.ts"),
+    MessageType: path.join(engineApi, "GameTypes.ts"),
+    PlayerType: path.join(engineApi, "GameTypes.ts"),
+  };
+  for (const [name, file] of Object.entries(sources)) {
+    const upstream = readEnum(file, name);
+    for (const [key, value] of Object.entries(h.api[name])) {
+      assert.equal(value, upstream[key], `${name}.${key}`);
+    }
+  }
+});
+
+test("every configurable sound previews, even with alerts off; volume 0 is silent", (t) => {
+  const h = harness(t, { recordSounds: false });
+  const doc = h.w.document;
+  doc.querySelector("#ofio-audio-master-toggle").click();
+  for (const toggle of doc.querySelectorAll("input[data-sound]:checked")) toggle.click();
+  const saved = JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings"));
+  assert.equal(saved.enabled, false);
+  assert.ok(Object.values(saved.sounds).every((enabled) => !enabled));
+  const buttons = [...doc.querySelectorAll("button[data-sound]")];
+  assert.deepEqual(new Set(buttons.map((b) => b.dataset.sound)), new Set(Object.keys(saved.sounds)));
+  for (const button of buttons) {
+    const before = h.tones.length;
+    button.click();
+    assert.ok(h.tones.length > before, button.dataset.sound);
+  }
+  const volume = doc.querySelector("#ofio-audio-volume");
+  volume.value = "0";
+  volume.dispatchEvent(new h.w.Event("input"));
+  const before = h.tones.length;
+  buttons[0].click();
+  assert.equal(h.tones.length, before);
+  assert.deepEqual(h.warnings, []);
+});
+
+test("threats map to OpenFront message types, sound together and deduplicate unit IDs", (t) => {
+  const h = harness(t);
+  // Message type 6 is a detonation.
+  h.update({ 14: [incoming(6, 98), incoming(4, 99, 2)] });
+  assert.deepEqual(h.heard, []);
+  const events = [4, 5, 7, 8].map((type, i) => incoming(type, i));
+  assert.equal(h.update({ 14: events }), "native-result");
+  assert.deepEqual(h.heard, ["mirv", "nuke", "hydrogenBomb", "navalInvasion"]);
+  h.advance(1000);
+  h.update({ 14: events });
+  assert.equal(h.heard.length, 4);
+});
+
+test("naval invasion is silent for a tribe's boat and sounds for a human's or a Nation's", (t) => {
+  const h = harness(t);
+  const boat = (id, ownerID) => unit(id, "Transport", { ownerID, pos: 5, targetTile: 9 });
+  h.enemy.data.type = "BOT";
+  h.update({ 1: [boat(10, 2)], 14: [incoming(8, 10)] });
+  assert.deepEqual(h.heard, []);
+  h.advance(1000);
+  h.update({ 1: [boat(11, 2)] });
+  h.update({ 14: [incoming(8, 11)] });
+  assert.deepEqual(h.heard, []);
+  h.other.data.type = "NATION";
+  h.update({ 1: [boat(12, 3)], 14: [incoming(8, 12)] });
+  assert.deepEqual(h.heard, ["navalInvasion"]);
+  h.enemy.data.type = "HUMAN";
+  h.advance(1000);
+  h.update({ 1: [boat(13, 2)], 14: [incoming(8, 13)] });
+  assert.deepEqual(h.heard, ["navalInvasion", "navalInvasion"]);
+  h.other.data.type = "BOT";
+  h.advance(1000);
+  h.update({ 1: [boat(14, 3), boat(15, 2)], 14: [incoming(8, 14), incoming(8, 15)] });
+  assert.equal(h.heard.length, 3);
+  h.advance(1000);
+  h.update({ 1: [unit(16, "Atom Bomb", { ownerID: 3 })], 14: [incoming(5, 16)] });
+  assert.deepEqual(h.heard.slice(3), ["nuke"]);
+  assert.deepEqual(h.warnings, []);
+});
+
+test("the last five seconds sound once each, hold while paused, and require a time limit", (t) => {
+  const h = harness(t);
+  h.game.maxTimerValue = 10;
+  const at = (elapsed, expected = []) => {
+    h.game.elapsed = elapsed;
+    h.advance(100);
+    h.update();
+    assert.deepEqual(h.heard.splice(0), expected, `elapsed ${elapsed}`);
+  };
+  at(593.9);
+  at(594.9);
+  for (let second = 595; second < 600; second++) {
+    at(second, ["matchCountdown"]);
+    for (let tenth = 1; tenth < 10; tenth++) at(second + tenth / 10);
+    if (second === 598) {
+      for (let paused = 0; paused < 30; paused++) at(598.9);
+    }
+  }
+  at(600);
+  at(600.5);
+
+  const untimed = harness(t);
+  for (const elapsed of [55, 56, 57, 58, 59, 595, 596, 597, 598, 599]) {
+    untimed.game.elapsed = elapsed;
+    untimed.advance(1000);
+    untimed.update();
+  }
+  assert.deepEqual(untimed.heard, []);
+});
+
+test("each countdown second plays its note of the preview at once, and the note ends within that second", (t) => {
+  const h = harness(t, { recordSounds: false });
+  h.game.maxTimerValue = 1;
+  for (const elapsed of [55, 56, 57, 58, 59]) { h.game.elapsed = elapsed; h.advance(1000); h.update(); }
+  const live = h.tones.splice(0);
+  assert.ok(live.every(({ start, stop }) => start === 0 && stop > start && stop < 1));
+  h.w.document.querySelector('.ofio-audio-preview-btn[data-sound="matchCountdown"]').click();
+  const preview = h.tones.splice(0);
+  assert.deepEqual([...new Set(preview.map((tone) => tone.start))], [0, 1, 2, 3, 4], "the preview plays one note per second");
+  assert.deepEqual(live.map((tone) => tone.hz), preview.map((tone) => tone.hz), "the game plays the previewed notes in order");
+});
+
+test("final countdown stops once a winner is declared and is not played late", async (t) => {
+  const h = harness(t);
+  h.game.maxTimerValue = 1;
+  h.game.elapsed = 57;
+  h.update();
+  assert.deepEqual(h.heard, ["matchCountdown"]);
+  h.game.elapsed = 58;
+  h.advance(1000);
+  h.update({ 12: [{ type: 12, winner: ["player", 2] }] });
+  h.game.elapsed = 59;
+  h.advance(1000);
+  h.update();
+  assert.equal(h.heard.length, 1);
+
+  const locked = harness(t, { audioState: "suspended" });
+  locked.game.maxTimerValue = 1;
+  locked.game.elapsed = 57;
+  locked.update();
+  locked.advance(1000);
+  locked.w.document.dispatchEvent(new locked.w.Event("pointerdown"));
+  await flushAsync();
+  assert.deepEqual(locked.heard, []);
+});
+
+test("repeated alerts during a cooldown play once when it expires", (t) => {
+  const h = harness(t);
+  h.update({ 14: [incoming(5, 1)] });
+  h.advance(100);
+  h.update({ 14: [incoming(5, 2), incoming(5, 3)] });
+  assert.deepEqual(h.heard, ["nuke"]);
+  h.advance(400);
+  h.poll();
+  assert.deepEqual(h.heard, ["nuke", "nuke"]);
+  h.advance(1000);
+  h.poll();
+  assert.deepEqual(h.heard, ["nuke", "nuke"]);
+});
+
+test("alliance requests and replies can sound together, and requests from Nations are silent", (t) => {
+  const h = harness(t);
+  h.update({
+    5: [{ recipientID: 1, requestorID: 2 }],
+    6: [{ request: { requestorID: 1, recipientID: 3 }, accepted: true }, { request: { requestorID: 1, recipientID: 2 }, accepted: false }],
+  });
+  assert.deepEqual(h.heard, ["allianceRequest", "allianceRequestAccepted", "allianceRequestRejected"]);
+  h.other.data.type = "NATION";
+  h.advance(1000);
+  h.update({ 5: [{ recipientID: 1, requestorID: 3 }] });
+  assert.equal(h.heard.length, 3);
+});
+
+test("quick chat and emoji sound for humans, not for Nations or our own messages", (t) => {
+  const h = harness(t);
+  h.other.data.type = "NATION";
+  h.update({
+    4: [{ playerID: 1, isFrom: true, recipient: "other" }, { playerID: 1, isFrom: false, recipient: "enemy" }],
+    11: [{ emoji: { recipientID: 1, senderID: 1 } }, { emoji: { recipientID: 1, senderID: 3 } }],
+  });
+  assert.deepEqual(h.heard, []);
+  h.update({ 4: [{ playerID: 1, isFrom: true, recipient: "enemy" }] });
+  h.advance(1000);
+  h.update({ 11: [{ emoji: { recipientID: 1, senderID: 2 } }] });
+  assert.deepEqual(h.heard, ["chat", "chat"]);
+});
+
+test("alliance expiry warns once per expiry tick for a given partner ID", (t) => {
+  const h = harness(t);
+  h.me.data.alliances = [{ id: 7, other: "enemy", expiresAt: h.game.tick + 299 }];
+  h.update();
+  h.advance(2000);
+  h.update();
+  assert.deepEqual(h.heard, ["allianceExpiringSoon"]);
+  h.me.data.alliances = [{ id: 7, other: "enemy", expiresAt: h.game.tick + 250 }];
+  h.update();
+  assert.deepEqual(h.heard, ["allianceExpiringSoon", "allianceExpiringSoon"]);
+  assert.deepEqual(h.warnings, []);
+});
+
+test("betrayal alerts distinguish a break against us from a land neighbor's break with someone else", async (t) => {
+  const h = harness(t);
+  h.update({ 7: [{ traitorID: 3, betrayedID: 1 }, { traitorID: 3, betrayedID: 2 }] });
+  await flushAsync();
+  assert.deepEqual(h.heard, ["betrayed"]);
+  h.advance(600);
+  h.update({ 7: [{ traitorID: 2, betrayedID: 3 }] });
+  await flushAsync();
+  assert.deepEqual(h.heard, ["betrayed", "neighborBetrayal"]);
+  h.advance(600);
+  h.update({ 7: [{ traitorID: 1, betrayedID: 2 }] });
+  await flushAsync();
+  assert.equal(h.heard.length, 2);
+});
+
+test("breaking an alliance with a traitor or a disconnected player is not a betrayal", async (t) => {
+  const h = harness(t);
+  h.me.data.traitor = true;
+  h.update({ 7: [{ traitorID: 3, betrayedID: 1 }] });
+  h.me.data.traitor = false;
+  h.other.data.disconnected = true;
+  h.advance(600);
+  h.update({ 7: [{ traitorID: 2, betrayedID: 3 }] });
+  await flushAsync();
+  assert.deepEqual(h.heard, []);
+});
+
+test("boat arrival sounds for a landing only, not for sunk, recalled or moving boats", (t) => {
+  const h = harness(t);
+  h.update({ 1: [
+    unit(1, "Transport", { pos: 5, targetTile: 9 }),
+    unit(2, "Transport", { isActive: false, pos: 5, targetTile: 9 }),
+    unit(3, "Transport", { isActive: false, pos: 9, targetTile: 9, transportShipState: { isRetreating: true } }),
+    unit(4, "Transport", { isActive: false, pos: 9, targetTile: 9, ownerID: 2 }),
+  ] });
+  assert.deepEqual(h.heard, []);
+  h.update({ 1: [unit(5, "Transport", { isActive: false, pos: 9, targetTile: 9, transportShipState: { isRetreating: false } })] });
+  assert.deepEqual(h.heard, ["boatArrival"]);
+});
+
+test("disconnect alerts distinguish a distant ally from a land neighbor", async (t) => {
+  const h = harness(t);
+  h.me.data.alliances = [{ id: 1, other: "other", expiresAt: h.game.tick + 10000 }];
+  h.other.data.disconnected = true;
+  h.advance(1000);
+  h.update();
+  assert.deepEqual(h.heard, ["allyDisconnected"]);
+  h.me.data.alliances = [];
+  h.enemy.data.disconnected = true;
+  h.advance(1000);
+  h.update();
+  await flushAsync();
+  assert.deepEqual(h.heard, ["allyDisconnected", "neighborDisconnected"]);
+});
+
+test("warship combat needs an enemy warship target, even one killed in the same batch", (t) => {
+  const h = harness(t);
+  h.update({ 1: [unit(1, "Warship", { targetUnitId: 2 }), unit(2, "Trade Ship", { ownerID: 2 })] });
+  assert.deepEqual(h.heard, []);
+  h.update({ 1: [unit(1, "Warship", { targetUnitId: 3 }), unit(3, "Warship", { ownerID: 2, isActive: false })] });
+  assert.deepEqual(h.heard, ["warshipCombat"]);
+});
+
+test("trade ship capture sounds once per ship", (t) => {
+  const h = harness(t);
+  const captured = unit(1, "Trade Ship", { ownerID: 2, lastOwnerID: 1 });
+  h.update({ 1: [captured] });
+  h.advance(1000);
+  h.update({ 1: [captured] });
+  assert.deepEqual(h.heard, ["tradeShipCaptured"]);
+});
+
+test("troop capacity uses config.maxTroops and sounds on rising levels only", (t) => {
+  const h = harness(t);
+  h.w.document.querySelector('input[data-sound="troopCapacityWarning"]').click();
+  h.me.data.troops = 70;
+  h.update();
+  h.me.data.troops = 90;
+  h.update();
+  h.advance(5000);
+  h.me.data.troops = 70;
+  h.update();
+  assert.deepEqual(h.heard, ["troopCapacityWarning", "troopCapacityCritical"]);
+});
+
+test("silo lead counts levels and allies, ignores teammates and requires a new lead", (t) => {
+  const h = harness(t);
+  h.me.data.alliances = [{ id: 1, other: "enemy", expiresAt: h.game.tick + 10000 }];
+  h.me.data.team = h.other.data.team = "red";
+  h.other.data.units = [silo(5)];
+  h.advance(1000);
+  h.update();
+  assert.deepEqual(h.heard, [], "a teammate's silos do not count");
+  h.enemy.data.units = [silo(2)];
+  h.advance(1000);
+  h.update();
+  assert.deepEqual(h.heard, ["enemyMissileSiloIncrease"], "an ally's silos count");
+  h.enemy.data.units = [silo(2), silo(1, true)];
+  h.advance(2100);
+  h.update();
+  assert.equal(h.heard.length, 2, "a silo under construction counts as one level");
+  h.other.data.team = undefined;
+  h.advance(2000);
+  h.update();
+  assert.equal(h.heard.length, 2, "a player joining the population (level 5) sets the lead silently");
+  h.enemy.data.units = [silo(4), silo(1)];
+  h.advance(2000);
+  h.update();
+  assert.equal(h.heard.length, 2, "a tie with the leader is silent");
+  h.enemy.data.units = [silo(4), silo(2)];
+  h.advance(2000);
+  h.update();
+  assert.equal(h.heard.length, 3, "an upgrade past the leader sounds");
+});
+
+// The defender has 50 troops.
+function landAttackHarness(t) {
+  const h = harness(t);
+  const variants = [];
+  h.api.SOUNDS.landAttack = (variant) => variants.push(variant);
+  const attack = (id, attackerID, troops, retreating = false) => ({ id, attackerID, targetID: 1, troops, retreating });
+  const wait = (seconds) => { h.game.tick += seconds * 10; h.advance(seconds * 1000); };
+  const attackOn = (targetID) => [{ id: "ours", attackerID: 1, targetID, troops: 5, retreating: false }];
+  return { h, variants, attack, wait, attackOn, attacks: h.me.data.incomingAttacks };
+}
+
+test("land attack uses the alert frame's troop threshold, cooldown and retaliation window", (t) => {
+  const { h, variants, attack, wait, attackOn, attacks } = landAttackHarness(t);
+  h.other.data.type = "BOT";
+  attacks.push(attack("a", 3, 30), attack("b", 2, 30, true), attack("c", 2, 9));
+  h.update();
+  assert.deepEqual(variants, [], "tribal, retreating and undersized attacks are silent");
+  attacks.push(attack("d", 2, 10));
+  h.update();
+  wait(2);
+  h.update();
+  assert.deepEqual(variants, ["attack"], "an attack at the 20% threshold sounds once");
+  h.other.data.type = "NATION";
+  wait(10);
+  attacks.push(attack("e", 3, 20));
+  h.update();
+  assert.equal(variants.length, 1, "an attack inside the frame's 15 s cooldown stays silent");
+  wait(5);
+  attacks.push(attack("f", 3, 20));
+  h.update();
+  assert.equal(variants.length, 2);
+  wait(20);
+  h.me.data.outgoingAttacks = attackOn(3);
+  attacks.push(attack("g", 3, 20));
+  h.update();
+  assert.equal(variants.length, 2, "an attack within 15 s of ours on that player is retaliation");
+  h.me.data.outgoingAttacks = [];
+  wait(20);
+  h.update({ 7: [{ traitorID: 2, betrayedID: 1 }] });
+  wait(5);
+  attacks.push(attack("h", 2, 20));
+  h.update();
+  assert.equal(variants.length, 2, "betrayal starts the same cooldown");
+  wait(11);
+  attacks.push(attack("i", 2, 20));
+  h.update();
+  assert.deepEqual(variants, ["attack", "attack", "attack"]);
+  h.me.data.alliances = [{ id: 1, other: "enemy", expiresAt: h.game.tick + 10000 }];
+  wait(20);
+  attacks.push(attack("j", 2, 20));
+  h.update();
+  assert.equal(variants.length, 3, "an ally's attack is silent");
+});
+
+test("a heavy land attack bypasses both alert windows once per attacker", (t) => {
+  const { h, variants, attack, wait, attackOn, attacks } = landAttackHarness(t);
+  attacks.push(attack("a", 2, 20));
+  h.update();
+  wait(2);
+  attacks.push(attack("b", 3, 49));
+  h.update();
+  assert.deepEqual(variants, ["attack"], "below our troops, the frame's cooldown holds");
+  wait(2);
+  attacks.push(attack("c", 3, 50));
+  h.update();
+  assert.deepEqual(variants, ["attack", "heavy"]);
+  // Reinforcing the attack gives it a new ID.
+  attacks.splice(attacks.findIndex((a) => a.id === "c"), 1, attack("c2", 3, 70));
+  wait(2);
+  h.update();
+  assert.equal(variants.length, 2, "reinforcements cannot bypass the cooldown again");
+  h.me.data.outgoingAttacks = attackOn(2);
+  attacks.push(attack("d", 2, 50));
+  wait(2);
+  h.update();
+  assert.deepEqual(variants, ["attack", "heavy", "heavy"], "retaliation does not silence a heavy attack");
+  for (let i = attacks.length - 1; i >= 0; i--) if (attacks[i].attackerID === 3) attacks.splice(i, 1);
+  wait(2);
+  h.update();
+  attacks.push(attack("e", 3, 50));
+  wait(2);
+  h.update();
+  assert.deepEqual(variants, ["attack", "heavy", "heavy", "heavy"], "after their attacks end, a new heavy one sounds");
+});
+
+test("renewal requests, sunk warships and sunk boats come from display events addressed to us", (t) => {
+  const h = harness(t);
+  const display = (messageType, message, extra = {}) => ({ type: 3, messageType, message, playerID: 1, ...extra });
+  h.other.data.type = "NATION";
+  h.update({ 3: [
+    display(21, "events_display.wants_to_renew_alliance", { focusPlayerID: 3 }),
+    display(21, "events_display.wants_to_renew_alliance", { focusPlayerID: 2, playerID: 3 }),
+    display(12, "events_display.trade_ship_captured", { params: { name: "Enemy" } }),
+    display(12, "events_display.unit_voluntarily_deleted"),
+    display(12, "events_display.unit_destroyed", { params: { unit: "unit_type.warship" }, playerID: 2 }),
+  ] });
+  assert.deepEqual(h.heard, [], "a Nation's renewal, others' messages, captures and deletions are silent");
+  h.update({ 3: [
+    display(21, "events_display.wants_to_renew_alliance", { focusPlayerID: 2 }),
+    display(12, "events_display.unit_destroyed", { params: { unit: "unit_type.warship" } }),
+    display(12, "events_display.unit_destroyed", { params: { unit: "unit_type.boat" } }),
+  ] });
+  assert.deepEqual(h.heard, ["allianceRenewRequest", "warshipDestroyed", "boatSunk"]);
+});
+
+test("target marks distinguish teammate requests, marks against us and unrelated marks", (t) => {
+  const h = harness(t);
+  h.update({ 10: [{ playerID: 2, targetID: 3 }, { playerID: 1, targetID: 2 }] });
+  assert.deepEqual(h.heard, []);
+  h.me.data.team = h.other.data.team = "red";
+  h.update({ 10: [{ playerID: 3, targetID: 2 }] });
+  assert.deepEqual(h.heard, ["allyTargetRequest"]);
+  h.advance(1000);
+  h.update({ 10: [{ playerID: 2, targetID: 1 }, { playerID: 3, targetID: 1 }] });
+  h.advance(1000);
+  h.poll();
+  assert.deepEqual(h.heard, ["allyTargetRequest", "targeted"]);
+});
+
+test("Doomsday Clock: the warning sounds when we are flagged, the decay bell once the warn window is over", (t) => {
+  const h = harness(t);
+  const at = (ticks) => { h.me.data.doomsdayTicks = ticks; h.advance(1000); h.update(); };
+  at(0);
+  at(150);
+  at(299); // last tick before decay
+  assert.deepEqual(h.heard, ["doomsdayWarning"]);
+  at(300);
+  at(900);
+  assert.deepEqual(h.heard, ["doomsdayWarning", "doomsdayDecay"]);
+  at(undefined);
+  h.advance(5000);
+  at(0);
+  assert.equal(h.heard.length, 3, "reentering the warning period sounds again");
+  assert.equal(h.heard[2], "doomsdayWarning");
+
+  const late = harness(t);
+  late.me.data.doomsdayTicks = 600;
+  late.update();
+  assert.deepEqual(late.heard, ["doomsdayDecay"]);
+});
+
+test("can afford: gold reaching the hydrogen bomb or MIRV price sounds once, and again only after falling below 90%", async (t) => {
+  const h = harness(t);
+  const gold = (amount) => { h.me.data.gold = amount; h.advance(100); h.update(); };
+  h.me.data.gold = 6_000_000;
+  h.update();
+  assert.deepEqual(h.heard, [], "no price is known until the worker answers");
+  await flushAsync();
+  const initialQuoteRequests = h.me.data.priceQueries;
+  gold(6_000_000);
+  assert.deepEqual(h.heard, [], "gold we already held when the price arrived is the baseline");
+  gold(4_000_000);
+  gold(4_999_999);
+  assert.deepEqual(h.heard, []);
+  gold(5_000_000);
+  assert.deepEqual(h.heard, ["canAffordHydrogen"]);
+  h.advance(3000);
+  gold(4_600_000); // above the reset threshold
+  gold(5_100_000);
+  assert.equal(h.heard.length, 1);
+  gold(4_400_000);
+  gold(5_000_000);
+  assert.deepEqual(h.heard, ["canAffordHydrogen", "canAffordHydrogen"]);
+  gold(25_000_000);
+  assert.deepEqual(h.heard.slice(2), ["canAffordMirv"]);
+  assert.equal(h.me.data.priceQueries, initialQuoteRequests, "game ticks reuse the current worker quotes");
+});
+
+test("can afford follows the MIRV price as it rises, and is silent for a disabled unit", async (t) => {
+  const h = harness(t);
+  const gold = (amount) => { h.me.data.gold = amount; h.advance(100); h.update(); };
+  await flushAsync();
+  gold(0);
+  gold(30_000_000);
+  assert.deepEqual(h.heard, ["canAffordHydrogen", "canAffordMirv"]);
+  h.me.data.prices.MIRV = 40_000_000;
+  h.advance(5000);
+  h.update();
+  await flushAsync();
+  gold(30_000_000);
+  gold(40_000_000);
+  assert.deepEqual(h.heard.slice(2), ["canAffordMirv"]);
+
+  const disabled = harness(t);
+  disabled.game.disabledUnits = ["MIRV", "Hydrogen Bomb"];
+  await flushAsync();
+  disabled.update();
+  disabled.me.data.gold = disabled.enemy.data.gold = 50_000_000;
+  disabled.advance(2000);
+  disabled.update();
+  assert.deepEqual(disabled.heard, []);
+});
+
+test("rival MIRV: a rival's gold sounds at the chosen share of the price, then at the price", async (t) => {
+  const h = harness(t);
+  const scan = () => { h.advance(1000); h.update(); };
+  h.other.data.gold = 30_000_000;
+  await flushAsync();
+  scan();
+  assert.deepEqual(h.heard, [], "gold a rival already held is the baseline");
+  h.enemy.data.gold = 19_999_999;
+  scan();
+  assert.deepEqual(h.heard, []);
+  h.enemy.data.gold = 20_000_000; // 80% warning threshold
+  scan();
+  assert.deepEqual(h.heard, ["rivalMirvSoon"]);
+  h.enemy.data.gold = 18_500_000; // above the warning's reset threshold
+  scan();
+  h.enemy.data.gold = 21_000_000;
+  scan();
+  assert.equal(h.heard.length, 1, "hovering at the threshold does not repeat");
+  h.enemy.data.gold = 25_000_000;
+  scan();
+  assert.deepEqual(h.heard, ["rivalMirvSoon", "rivalMirvReady"]);
+  h.enemy.data.gold = 23_000_000; // above the full-price alert's reset threshold
+  scan();
+  h.enemy.data.gold = 26_000_000;
+  scan();
+  assert.equal(h.heard.length, 2);
+  h.enemy.data.gold = 1_000_000;
+  h.advance(5000);
+  scan();
+  h.enemy.data.gold = 25_000_000;
+  scan();
+  assert.deepEqual(h.heard.slice(2), ["rivalMirvReady"], "full price takes priority");
+});
+
+test("rival MIRV counts allies, ignores teammates, Nations and the disconnected, and follows the setting", async (t) => {
+  const h = harness(t);
+  const scan = () => { h.advance(1000); h.update(); };
+  await flushAsync();
+  scan();
+  const crossPrice = () => {
+    h.other.data.gold = 0;
+    scan();
+    h.other.data.gold = 30_000_000;
+    scan();
+    assert.deepEqual(h.heard, []);
+  };
+  h.me.data.team = h.other.data.team = "red";
+  crossPrice();
+  h.other.data.team = undefined;
+  h.other.data.type = "NATION";
+  crossPrice();
+  h.other.data.type = "HUMAN";
+  h.other.data.disconnected = true;
+  crossPrice();
+  h.other.data.disconnected = false;
+  scan();
+  assert.deepEqual(h.heard, [], "a reconnecting player's gold is the baseline");
+
+  h.me.data.alliances = [{ id: 1, other: "enemy", expiresAt: h.game.tick + 10000 }];
+  const input = h.w.document.querySelector("#ofio-rival-mirv-percent");
+  assert.equal(input.value, "80");
+  input.value = "60";
+  input.dispatchEvent(new h.w.Event("change"));
+  h.enemy.data.gold = 15_000_000;
+  scan();
+  assert.deepEqual(h.heard, ["rivalMirvSoon"], "the selected threshold applies to allies");
+  input.value = "20";
+  input.dispatchEvent(new h.w.Event("change"));
+  assert.equal(input.value, "50");
+  assert.equal(JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings")).rivalMirvSoonPercent, 50);
+
+  const saved = harness(t, { savedSettings: { rivalMirvSoonPercent: 90 } });
+  assert.equal(saved.w.document.querySelector("#ofio-rival-mirv-percent").value, "90");
+});
+
+test("donations to us sound with their kind; Nations' donations are silent", (t) => {
+  const h = harness(t);
+  const kinds = [];
+  h.api.SOUNDS.donationReceived = (kind) => kinds.push(kind);
+  h.other.data.type = "NATION";
+  h.update({ 23: [
+    { donationType: "troops", senderId: "other", recipientId: "me", amount: 10n },
+    { donationType: "gold", senderId: "me", recipientId: "enemy", amount: 10n },
+  ] });
+  assert.deepEqual(kinds, []);
+  h.update({ 23: [{ donationType: "gold", senderId: "enemy", recipientId: "me", amount: 10n }] });
+  h.advance(1000);
+  h.update({ 23: [{ donationType: "troops", senderId: "enemy", recipientId: "me", amount: 10n }] });
+  assert.deepEqual(kinds, ["gold", "troops"]);
+});
+
+test("embargo alerts track eligible starts against us and sound once when lifted", (t) => {
+  const h = harness(t);
+  const event = (kind, playerID, embargoedID = 1) => ({ event: kind, playerID, embargoedID });
+  h.other.data.type = "NATION";
+  h.me.data.outgoingAttacks = [{ id: "x", attackerID: 1, targetID: 2, troops: 5, retreating: false }];
+  h.update({ 20: [event("start", 2), event("start", 3), event("start", 1, 2)] });
+  h.me.data.outgoingAttacks = [];
+  h.advance(2000);
+  h.update({ 20: [event("stop", 2), event("stop", 3), event("stop", 1, 2)] });
+  assert.deepEqual(h.heard, []);
+  h.update({ 20: [event("start", 2)] });
+  assert.deepEqual(h.heard, ["embargo"]);
+  h.advance(2000);
+  h.update({ 20: [event("stop", 2)] });
+  assert.deepEqual(h.heard, ["embargo", "embargoLifted"]);
+  h.advance(2000);
+  h.update({ 20: [event("stop", 2)] });
+  assert.deepEqual(h.heard, ["embargo", "embargoLifted"]);
+});
+
+test("weak neighbor warns across new borders at 15% or less and resets above 20%", async (t) => {
+  const h = harness(t);
+  const scan = async (ms = 1000) => { h.advance(ms); h.update(); await flushAsync(); };
+  h.other.data.troops = 10; // initially outside our border
+  h.enemy.data.troops = 16;
+  await scan();
+  assert.deepEqual(h.heard, []);
+  h.enemy.data.troops = 15;
+  await scan();
+  assert.deepEqual(h.heard, ["weakNeighbor"]);
+  h.enemy.data.troops = 19;
+  await scan();
+  h.enemy.data.troops = 12;
+  await scan();
+  assert.equal(h.heard.length, 1, "no repeat below the 20% recovery line");
+  h.enemy.data.troops = 21;
+  await scan();
+  h.enemy.data.troops = 14;
+  await scan();
+  assert.equal(h.heard.length, 2, "recovering above 20% re-arms it");
+  h.game.tileOwners[0] = 3; // the weak player now borders us
+  await scan(5000);
+  assert.equal(h.heard.length, 3);
+});
+
+test("weak neighbor counts Nations and ignores tribes and allies", async (t) => {
+  const h = harness(t);
+  const scan = async () => { h.advance(1000); h.update(); await flushAsync(); };
+  h.enemy.data.type = "BOT";
+  h.enemy.data.troops = 5;
+  await scan();
+  h.enemy.data.type = "NATION";
+  h.me.data.alliances = [{ id: 1, other: "enemy", expiresAt: h.game.tick + 10000 }];
+  await scan();
+  assert.deepEqual(h.heard, []);
+  h.me.data.alliances = [];
+  await scan();
+  assert.deepEqual(h.heard, ["weakNeighbor"]);
+});
+
+function inSpawnPhase(h) {
+  h.game.spawn = true;
+  h.me.data.spawned = false;
+  h.me.data.alive = false;
+}
+
+test("spawn reminder sounds once in the last three seconds to choose a spawn", (t) => {
+  const h = harness(t);
+  inSpawnPhase(h);
+  const at = (tick) => { h.game.tick = tick; h.advance(100); h.update(); };
+  at(269); // 3.1 seconds left
+  assert.deepEqual(h.heard, []);
+  at(270);
+  at(271);
+  at(290);
+  assert.deepEqual(h.heard, ["spawnReminder"]);
+  h.poll();
+  assert.equal(h.w.document.getElementById("ofio-audio-status").textContent, "Spawn phase · alerts start when it ends");
+});
+
+test("spawn reminder is silent once spawned, and in random-spawn, singleplayer, spectator and replay games", (t) => {
+  for (const setup of [
+    (h) => { h.me.data.spawned = true; },
+    (h) => { h.game.randomSpawn = true; },
+    (h) => { h.game.gameType = "Singleplayer"; },
+    (h) => { h.game.spectator = true; },
+    (h) => { h.game.replay = true; },
+    (h) => { h.game.myPlayer = () => null; },
+  ]) {
+    const h = harness(t);
+    inSpawnPhase(h);
+    setup(h);
+    h.game.tick = 280;
+    h.update();
+    assert.deepEqual(h.heard, [], setup.toString());
+  }
+});
+
+test("a spawn reminder held by locked audio is dropped once we spawn", async (t) => {
+  const h = harness(t, { audioState: "suspended" });
+  inSpawnPhase(h);
+  h.game.tick = 280;
+  h.update();
+  h.poll();
+  assert.match(h.w.document.getElementById("ofio-audio-status").textContent, /^Spawn phase · click/);
+  h.me.data.spawned = true;
+  h.w.document.dispatchEvent(new h.w.Event("pointerdown"));
+  await flushAsync();
+  assert.deepEqual(h.heard, []);
+});
+
+test("preview buttons play attack and donation variants, and related cues, differently", (t) => {
+  const h = harness(t, { recordSounds: false });
+  const preview = ([key, label = ""]) => {
+    const buttons = [...h.w.document.querySelectorAll(`button[data-sound="${key}"]`)];
+    const button = buttons.find((b) => b.textContent.includes(label));
+    assert.ok(button, `missing preview for ${key} ${label}`);
+    const before = h.tones.length;
+    button.click();
+    return h.tones.slice(before).map(({ hz, start }) => [hz, start]);
+  };
+  for (const [a, b] of [
+    [["landAttack", "Attack"], ["landAttack", "Heavy"]],
+    [["donationReceived", "Troops"], ["donationReceived", "Gold"]],
+    [["warshipDestroyed"], ["boatSunk"]],
+    [["allianceRequest"], ["allianceExpiringSoon"]],
+  ]) {
+    assert.notDeepEqual(preview(a), preview(b), `${a.join(" ")} vs ${b.join(" ")}`);
+  }
+});
+
+test("incoming threats stay silent in replays, spectator mode, spawn phase and catch-up", (t) => {
+  const h = harness(t);
+  let id = 0;
+  for (const setup of [
+    () => { h.game.replay = true; },
+    () => { h.game.spawn = true; },
+    () => { h.me.data.alive = false; },
+    () => { h.game.catchingUp = true; h.enemy.data.units = [silo(4)]; },
+  ]) {
+    setup();
+    const before = h.game.nativeCalls;
+    h.update({ 14: [incoming(5, id++)] });
+    assert.equal(h.game.nativeCalls, before + 1, "each paused update still reaches the game once");
+    h.game.replay = h.game.spawn = h.game.catchingUp = false;
+    h.me.data.alive = true;
+  }
+  h.advance(1000);
+  h.update();
+  assert.deepEqual(h.heard, [], "silos built during catch-up become the baseline");
+});
+
+test("a user gesture unlocks audio and plays the pending alert", async (t) => {
+  const h = harness(t, { audioState: "suspended" });
+  h.update({ 14: [incoming(5, 1)] });
+  assert.deepEqual(h.heard, []);
+  assert.match(h.w.document.getElementById("ofio-audio-status").textContent, /enable audio/);
+  h.w.document.dispatchEvent(new h.w.Event("pointerdown"));
+  await flushAsync();
+  assert.deepEqual(h.heard, ["nuke"]);
+  h.poll();
+  assert.equal(h.w.document.getElementById("ofio-audio-status").textContent, "Game connected");
+});
+
+test("a stale queued alert is dropped once audio unlocks", async (t) => {
+  const h = harness(t, { audioState: "suspended" });
+  h.update({ 14: [incoming(5, 1)] });
+  h.advance(11000);
+  h.w.document.dispatchEvent(new h.w.Event("keydown"));
+  await flushAsync();
+  assert.equal(h.w.OpenFrontAudioNotifications.status().audioState, "running");
+  assert.deepEqual(h.heard, []);
+});
+
+test("a new GameView is hooked, the old one restored; destroy cleans up", (t) => {
+  const h = harness(t);
+  const next = makeGame(h.players);
+  const nextUpdate = next.update;
+  h.w.document.querySelector("control-panel").game = next;
+  h.poll();
+  assert.equal(h.game.update, h.originalUpdate);
+  next.update({ updates: { 14: [incoming(4, 1)] } });
+  assert.deepEqual(h.heard, ["mirv"]);
+  h.w.OpenFrontAudioNotifications.destroy();
+  assert.equal(next.update, nextUpdate);
+  assert.equal(h.w.document.getElementById("ofio-audio-panel"), null);
+  assert.equal(h.w.OpenFrontAudioNotifications, undefined);
+});
+
+test("saved settings: Neighbor Betrayal inherits the old Betrayed choice", (t) => {
+  const h = harness(t, { savedSettings: { sounds: { betrayed: false } } });
+  const doc = h.w.document;
+  assert.equal(doc.querySelector('input[data-sound="neighborBetrayal"]').checked, false);
+  assert.equal(doc.querySelector('input[data-sound="neighborDisconnected"]').checked, true);
+});
+
+test("native effects filter forwards selected cues and unrelated events, then restores stock playback", (t) => {
+  const h = harness(t);
+  const events = [];
+  class Bus {
+    emit(event) {
+      assert.equal(this, bus);
+      events.push(event);
+      return "delivered";
+    }
+  }
+  const bus = new Bus();
+  const panel = h.w.document.querySelector("control-panel");
+  panel.eventBus = bus;
+  const filter = h.w.document.querySelector("#ofio-filter-game-effects");
+  assert.equal(filter.checked, false);
+  assert.equal(bus.emit({ effect: "build-city" }), "delivered");
+  filter.click();
+  assert.equal(bus.emit({ effect: "build-city" }), undefined);
+  assert.deepEqual(events, [{ effect: "build-city" }], "only the unfiltered event reached the bus");
+  for (const event of [{ effect: "ka-ching" }, { effect: "nuke-warning" }, { intent: "spawn" }]) {
+    assert.equal(bus.emit(event), "delivered");
+    assert.equal(events.at(-1), event);
+  }
+  h.w.document.querySelector('[data-game-effect="build-city"]').click();
+  assert.equal(bus.emit({ effect: "build-city" }), "delivered");
+  const saved = JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings"));
+  assert.equal(saved.filterGameEffects, true);
+  assert.deepEqual(new Set(saved.selectedGameEffects), new Set(["ka-ching", "build-city"]));
+  const transport = { effect: "transport-ship" };
+  filter.click();
+  assert.equal(bus.emit(transport), "delivered");
+  filter.click();
+  assert.equal(bus.emit(transport), undefined);
+  panel.game = null;
+  h.poll();
+  assert.equal(bus.emit(transport), "delivered");
+  Bus.prototype.emit = () => "updated game handler";
+  assert.equal(bus.emit(transport), "updated game handler");
+});
+
+test("native filter follows the injected mixer and releases it on teardown", (t) => {
+  const h = harness(t, {savedSettings: {filterGameEffects: true, selectedGameEffects: []}});
+  const calls = [];
+  const mixer = {play(cue) { calls.push(cue); }};
+  h.w.OpenFrontAPI = { gameView: h.game, soundManager: {mixer} };
+  h.poll();
+  mixer.play("ka-ching");
+  mixer.play("transport-ship");
+  mixer.play("message");
+  assert.deepEqual(calls, ["message"]);
+  h.w.document.querySelector('[data-game-effect="ka-ching"]').click();
+  mixer.play("ka-ching");
+  assert.deepEqual(calls, ["message", "ka-ching"]);
+  h.w.OpenFrontAudioNotifications.destroy();
+  mixer.play("transport-ship");
+  assert.deepEqual(calls, ["message", "ka-ching", "transport-ship"]);
+});
+
+test("native previews use the game recording and panel volume without enabling the effect", (t) => {
+  const h = harness(t, { savedSettings: { enabled: false, filterGameEffects: true, volume: 35 } });
+  const played = [];
+  const playing = new Set();
+  h.w.Audio = class {
+    async play() { playing.add(this); played.push([this.src, this.volume]); }
+    pause() { playing.delete(this); }
+  };
+  h.w.BOOTSTRAP_CONFIG = { cdnBase: "https://cdn.example/game_assets/", assetManifest: {
+    "sounds/effects/build-city.mp3": "/_assets/sounds/effects/build-city.hash.mp3",
+  } };
+  const doc = h.w.document;
+  for (const input of doc.querySelectorAll("[data-game-effect]")) {
+    assert.ok(doc.querySelector(`[data-preview-effect="${input.dataset.gameEffect}"]`));
+  }
+  assert.equal(doc.querySelector('[data-preview-effect="game-start-alert"]'), null);
+  doc.querySelector('[data-preview-effect="build-city"]').click();
+  doc.querySelector('[data-preview-effect="ka-ching"]').click();
+  assert.deepEqual(played, [
+    ["https://cdn.example/game_assets/_assets/sounds/effects/build-city.hash.mp3", .35],
+    ["/sounds/effects/ka-ching.mp3", .35],
+  ]);
+  assert.deepEqual([...playing].map((audio) => audio.src), ["/sounds/effects/ka-ching.mp3"]);
+  assert.equal(doc.querySelector('[data-game-effect="build-city"]').checked, false);
+  h.w.OpenFrontAudioNotifications.destroy();
+  assert.equal(playing.size, 0);
+});

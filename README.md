@@ -2,33 +2,80 @@
 
 Plays lightweight (generated) audio alerts for important OpenFront.io events, so you don’t miss threats, messages, or key state changes while multitasking.
 
+## Filter built-in sound effects
+
+Enable **Audio → ⚙ → Built-in Sound Effects → Play selected game effects only**, then select the sounds to keep under **Choose effects**. Only **Conquer a tribe or Nation (ka-ching)** is preselected. Turn off the filter to restore all effects.
+
+The filter affects only OpenFront’s **Sound Effects** channel. To hear effects in a match, set **Master Volume** and **Sound Effects** above zero in **Settings → Audio**. The userscript’s master switch controls its alerts. Its volume slider controls alerts and **▶** previews.
+
 ## What it notifies you about
 
 ### Incoming threats
-- **MIRV**
-- **Nuke**
-- **Hydrogen Bomb**
-- **Naval Invasion**
+
+- **MIRV**, **Nuke**, **Hydrogen Bomb** — can sound alongside OpenFront’s incoming strike warning.
+- **Naval Invasion** — incoming transports, except those sent by tribes.
+- **Land Attack** — new hostile land attacks, including transport landings, even with the visual alert frame off. Tribes and retreating attacks are silent.
+
+  - **Attack** — a rising two-tone sweep for attacks with at least 20% of your troop count. A qualifying attack or betrayal against you starts a 15-second cooldown. Your own attack on that player opens a separate 15-second retaliation window that renews while your attack continues.
+  - **Heavy** — a double sweep for attacks matching or exceeding your troop count. The first heavy attack from each attacker bypasses both windows. This exception resets when their attacks on you end.
+
+- **Targeted by a Player** — a radar ping with an echo.
+
+Silo and rival MIRV alerts track living, connected humans outside your team, including allies.
+
+- **Silo Lead Increased** — a rival’s combined silo levels exceed the previous lead. A silo under construction counts as one level. Joining or reconnecting alone is silent.
+- **Rival Nears MIRV Price** — two faint sweeps at the share you set beside the checkbox (50–95%, default 80%).
+- **Rival Can Afford MIRV** — three sweeps over a low note at full price. This alert takes priority if rivals cross both thresholds in the same scan.
+
+Both MIRV alerts compare rivals’ gold with your quoted price, regardless of silo ownership. The standard price rises with each MIRV launch. A rival’s first balance after joining or reconnecting sets a silent baseline. Their alert level drops only below 90% of its threshold.
 
 ### Communication
-- **Chat & Emoji** (incoming)
+
+- **Quick Chat & Emoji** — direct messages to you, except those from Nations.
+- **Ally Target Request** — a blip, rising sweep and click when a teammate or ally marks someone else.
 
 ### Troop management
-- **Capacity Warning (64%)** — your troop income rate starts dropping
+
+- **Capacity Warning (65%)** — off by default.
 - **Capacity Critical (82%)** — troop income is severely reduced
 
+### Gold
+
+- **Can Afford Hydrogen Bomb** — a two-note fanfare.
+- **Can Afford MIRV** — a four-note fanfare.
+
+After the first quote, reaching a unit’s price plays its fanfare. It resets when your gold falls below 90% of the current price. All gold alerts skip disabled units and zero-price quotes.
+
 ### Alliance events
-- **Alliance Request**
+
+- **Alliance Request** — incoming requests from living players other than Nations.
+- **Renewal Requested** — two quick knocks for a human ally’s request.
 - **Request Accepted / Rejected**
-- **Expiring Soon** (30 seconds before)
+- **Expiring Soon** — the request knock with a quieter echo on entering the renewal window (normally the last 30 seconds).
 - **Alliance Ended**
-- **Betrayed**
-- **Ally Disconnected**
+- **Betrayed You** — two low pulses.
+- **Neighbor Betrayal** — one low pulse when a land neighbor betrays someone else. Both betrayal alerts skip breaks with a traitor or disconnected player.
+- **Ally Disconnected** — includes teammates.
+- **Neighbor Disconnected** — other players who share a land border with you.
+
+### Ships
+
+- **Boat Arrival** — your transport lands at its destination. Recalls are silent.
+- **Boat Sunk** — three descending bubbles for your transport.
+- **Warship Combat** — your warship targets an enemy warship.
+- **Warship Destroyed** — five descending bubbles for your warship.
+- **Trade Ship Captured**
 
 ### Game events
-- **Boat Arrival** (your transport ship arrives or is destroyed)
-- **Trade Ship Captured**
-- **Warship Combat** (your warship engages an active enemy warship)
+
+- **Donation Received** — a rising arpeggio for troops, an octave higher for gold. Nations’ donations are silent.
+- **Embargo Against You** — skips Nations and current attack targets, who can embargo you automatically.
+- **Embargo Lifted** — the embargo sound in reverse when a tracked embargo ends. Muting the start sound still allows the lift alert.
+- **Weak Neighbor (≤15%)** — a hostile human or Nation counts as weak at 15% of troop capacity or less and recovers above 20%. The trill sounds once you share a land border, even if they weakened earlier.
+- **Doomsday Clock Warning** — a tick-tock when the game flags your side for holding too little land.
+- **Doomsday Troop Decay** — a deep bell when the warning period ends.
+- **Spawn Reminder (3s)** — a tick-tock if you still need to spawn in the last three seconds. Skips singleplayer, random-spawn and tutorial games.
+- **Final Countdown (5s)** — four descending notes (A, G, F, E) in timed matches, then an A octave with one second left.
 
 ## In-game panel
 
@@ -36,7 +83,8 @@ The script adds a draggable **🔊 Audio** panel:
 
 - Master enable/disable toggle
 - Volume slider
-- Preview button (▶) for each sound
+- Preview buttons (▶) for all sounds, including variants
+- Status line (waiting for game, alerts paused, audio locked)
 - Minimize / expand
 - Remembers settings + panel position
 
@@ -46,9 +94,19 @@ Use Tampermonkey’s menu for the page to quickly:
 
 ## Notes / behavior
 
-- Sounds are generated via the **Web Audio API** (no external audio files).
-- Cooldowns are used to prevent spam during rapid event bursts.
-- Some events depend on what the game sends in updates; if OpenFront changes internal event payloads, a sound may stop firing until adjusted.
+- Click or press a key on the page to unlock the Web Audio alerts.
+- Each alert type has its own cooldown and queues at most one sound. Queued sounds expire after 10 seconds, except spawn reminders (3 seconds) and countdown notes (0.5 seconds).
+- Alerts pause during replays, while spectating or dead, and during catch-up. Only the Spawn Reminder can sound during the spawn phase.
+- Changes to OpenFront’s engine enums or the `GameView` on `<control-panel>` can interrupt alerts.
+- `window.OpenFrontAudioNotifications.status()` reports the game connection and audio state. `window.OpenFrontAudioNotifications.destroy()` stops the script and removes the panel.
+
+## Tests
+
+Run from this directory with `jsdom` installed (an OpenFront development dependency). The enum test skips if `../../packages/engine-api/src/game` is missing.
+
+```bash
+node --test tests/openfront-audio-notifications.test.cjs
+```
 
 ## Install
 
