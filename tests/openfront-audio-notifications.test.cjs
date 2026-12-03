@@ -125,9 +125,12 @@ function harness(t, { recordSounds = true, audioState = "running", savedSettings
     createOscillator() {
       const tone = {};
       return {
-        frequency: { ...param(), setValueAtTime(hz) { tone.hz = hz; } },
+        frequency: {
+          setValueAtTime(hz) { tone.hz = hz; },
+          exponentialRampToValueAtTime(hz) { tone.endHz = hz; },
+        },
         connect() {},
-        start(time) { tone.start = time; tones.push(tone); },
+        start(time) { tone.type = this.type; tone.start = time; tones.push(tone); },
         stop(time) { tone.stop = time; },
       };
     }
@@ -427,6 +430,37 @@ test("boat arrival sounds for a landing only, not for sunk, recalled or moving b
   assert.deepEqual(h.heard, ["boatArrival"]);
 });
 
+test("neighbor disconnect spaces the ally disconnect notes farther apart", (t) => {
+  const h = harness(t, { recordSounds: false });
+  const preview = (key) => {
+    h.w.document.querySelector(`button[data-sound="${key}"]`).click();
+    return h.tones.splice(0);
+  };
+  const ally = preview("allyDisconnected");
+  assert.deepEqual(ally.map(({ hz }) => hz), [660, 520, 390]);
+  assert.deepEqual(ally.map(({ start }) => start), [0, 0.14, 0.28]);
+  const neighbor = preview("neighborDisconnected");
+  assert.deepEqual(neighbor.map(({ start }) => Math.round(start * 1000) / 1000), [0, 0.19, 0.38]);
+  assert.deepEqual(neighbor.map(({ type, hz, endHz, start, stop }) => ({ type, hz, endHz, length: stop - start })),
+    ally.map(({ type, hz, endHz, start, stop }) => ({ type, hz, endHz, length: stop - start })));
+});
+
+test("lifting an embargo reverses the order of the two notes and the click", (t) => {
+  const h = harness(t, { recordSounds: false });
+  const preview = (key) => {
+    h.w.document.querySelector(`button[data-sound="${key}"]`).click();
+    return h.tones.splice(0);
+  };
+  const notes = (tones) => tones.filter((tone) => tone.type === "triangle" && tone.hz > 200).map(({ hz }) => hz);
+  const latch = (tones) => tones.find((tone) => tone.type === "square");
+  const embargo = preview("embargo");
+  const lifted = preview("embargoLifted");
+  assert.deepEqual(notes(embargo), [659, 440]);
+  assert.deepEqual(notes(lifted), [440, 659]);
+  assert.equal(latch(embargo).start, Math.max(...embargo.map(({ start }) => start)));
+  assert.equal(latch(lifted).start, 0);
+});
+
 test("disconnect alerts distinguish a distant ally from a land neighbor", async (t) => {
   const h = harness(t);
   h.me.data.alliances = [{ id: 1, other: "other", expiresAt: h.game.tick + 10000 }];
@@ -605,6 +639,41 @@ test("renewal requests, sunk warships and sunk boats come from display events ad
     display(12, "events_display.unit_destroyed", { params: { unit: "unit_type.boat" } }),
   ] });
   assert.deepEqual(h.heard, ["allianceRenewRequest", "warshipDestroyed", "boatSunk"]);
+});
+
+test("both gold alerts open with two coins and MIRV ends with a higher coin and a gold bar", (t) => {
+  const h = harness(t, { recordSounds: false });
+  const preview = (key) => {
+    h.w.document.querySelector(`button[data-sound="${key}"]`).click();
+    return h.tones.splice(0);
+  };
+  const hydrogen = preview("canAffordHydrogen");
+  assert.ok(hydrogen.every((tone) => tone.type === "sine"));
+  assert.deepEqual(hydrogen.map(({ hz, start }) => [Math.round(hz), start]), [
+    [1760, 0], [4858, 0], [9504, 0],
+    [2349, 0.09], [6483, 0.09], [12685, 0.09],
+  ]);
+  const mirv = preview("canAffordMirv");
+  assert.deepEqual(mirv.slice(0, hydrogen.length), hydrogen);
+  const end = (tones) => Math.max(...tones.map((tone) => tone.stop));
+  assert.ok(end(mirv) > end(hydrogen) + 0.5);
+  assert.deepEqual(mirv.filter((tone) => tone.start === 0.4).map(({ hz }) => Math.round(hz)), [3136, 8655, 523, 1255, 2040],
+    "the final coin’s second overtone exceeds the 15 kHz cutoff");
+});
+
+test("ally target requests repeat the low Quick Chat note and lengthen the high note", (t) => {
+  const h = harness(t, { recordSounds: false });
+  const preview = (key) => {
+    h.w.document.querySelector(`button[data-sound="${key}"]`).click();
+    return h.tones.splice(0);
+  };
+  const [low, high] = preview("chat");
+  const doubleTap = preview("allyTargetRequest");
+  assert.deepEqual(doubleTap, [
+    low,
+    { ...low, start: 0.067, stop: 0.067 + 0.05 + 0.01 },
+    { ...high, start: 0.136, stop: 0.136 + 0.083 + 0.01 },
+  ]);
 });
 
 test("target marks distinguish teammate requests, marks against us and unrelated marks", (t) => {
@@ -856,6 +925,32 @@ test("weak neighbor counts Nations and ignores tribes and allies", async (t) => 
   assert.deepEqual(h.heard, ["weakNeighbor"]);
 });
 
+test("attacking a weak neighbor suppresses the alert until recovery", async (t) => {
+  const h = harness(t);
+  const scan = async (seconds = 1) => { h.game.tick += seconds * 10; h.advance(seconds * 1000); h.update(); await flushAsync(); };
+  h.me.data.outgoingAttacks = [{ id: "a", attackerID: 1, targetID: 2, troops: 50, retreating: false }];
+  await scan();
+  h.enemy.data.troops = 10;
+  await scan();
+  h.me.data.outgoingAttacks = [];
+  await scan(20);
+  assert.deepEqual(h.heard, [], "suppression outlasts the retaliation window");
+  h.enemy.data.troops = 21;
+  await scan();
+  h.enemy.data.troops = 10;
+  await scan();
+  assert.deepEqual(h.heard, ["weakNeighbor"]);
+
+  const late = harness(t);
+  const lateScan = async () => { late.game.tick += 10; late.advance(1000); late.update(); };
+  late.enemy.data.troops = 10;
+  lateScan();
+  late.me.data.outgoingAttacks = [{ id: "a", attackerID: 1, targetID: 2, troops: 50, retreating: false }];
+  late.update();
+  await flushAsync();
+  assert.deepEqual(late.heard, [], "an attack during the border query suppresses the pending alert");
+});
+
 function inSpawnPhase(h) {
   h.game.spawn = true;
   h.me.data.spawned = false;
@@ -1076,4 +1171,54 @@ test("native previews use the game recording and panel volume without enabling t
   assert.equal(doc.querySelector('[data-game-effect="build-city"]').checked, false);
   h.w.OpenFrontAudioNotifications.destroy();
   assert.equal(playing.size, 0);
+});
+
+test("the human conquest ka-ching setting persists and works with the filter on or off", (t) => {
+  const h = harness(t);
+  const events = [];
+  class PlaySoundEffectEvent { constructor(effect) { this.effect = effect; } }
+  const bus = { emit(event) { events.push(event); return "delivered"; } };
+  h.w.document.querySelector("control-panel").eventBus = bus;
+  const kaChing = h.w.document.querySelector("#ofio-human-conquest-ka-ching");
+  assert.equal(kaChing.checked, false);
+  bus.emit(new PlaySoundEffectEvent("conquered"));
+  assert.equal(events.at(-1).effect, "conquered");
+
+  kaChing.click();
+  const original = new PlaySoundEffectEvent("conquered");
+  assert.equal(bus.emit(original), "delivered");
+  assert.equal(events.at(-1).effect, "ka-ching");
+  assert.ok(events.at(-1) instanceof PlaySoundEffectEvent);
+  assert.equal(original.effect, "conquered");
+  bus.emit(new PlaySoundEffectEvent("build-city"));
+  assert.equal(events.at(-1).effect, "build-city");
+  assert.equal(JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings")).humanConquestKaChing, true);
+
+  h.w.document.querySelector("#ofio-filter-game-effects").click();
+  const count = events.length;
+  bus.emit(new PlaySoundEffectEvent("conquered"));
+  assert.equal(events.length, count, "selecting ka-ching alone leaves human conquest muted");
+  h.w.document.querySelector('[data-game-effect="conquered"]').click();
+  bus.emit(new PlaySoundEffectEvent("conquered"));
+  assert.equal(events.at(-1).effect, "ka-ching");
+
+  h.w.document.querySelector("#ofio-filter-game-effects").click();
+  kaChing.click();
+  bus.emit(new PlaySoundEffectEvent("conquered"));
+  assert.equal(events.at(-1).effect, "conquered");
+});
+
+test("the mixer and preview use the saved human conquest cue", (t) => {
+  const h = harness(t, { savedSettings: { humanConquestKaChing: true } });
+  const calls = [];
+  const mixer = { play(cue) { calls.push(cue); } };
+  h.w.OpenFrontAPI = { gameView: h.game, soundManager: { mixer } };
+  h.poll();
+  mixer.play("conquered");
+  mixer.play("build-city");
+  assert.deepEqual(calls, ["ka-ching", "build-city"]);
+  const played = [];
+  h.w.Audio = class { async play() { played.push(this.src); } pause() {} };
+  h.w.document.querySelector('[data-preview-effect="conquered"]').click();
+  assert.deepEqual(played, ["/sounds/effects/ka-ching.mp3"]);
 });

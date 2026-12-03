@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenFront.io - Audio Notifications
 // @namespace    https://github.com/antigrid/openfront-audio-notifications
-// @version      0.1.0
+// @version      0.1.1
 // @description  Adds configurable audio alerts for OpenFront.io events (threats, messages, alliance/game status changes, and other in-game notifications).
 // @author       antigrid (Discord: webdev.js)
 // @match        https://*.openfront.io/*
@@ -142,6 +142,7 @@
     panelVisible: true,
     filterGameEffects: false,
     selectedGameEffects: new Set(["ka-ching"]),
+    humanConquestKaChing: false,
     rivalMirvSoonPercent: RIVAL_MIRV_SOON_PERCENT.default,
     sounds: {
       mirv: true,
@@ -195,6 +196,7 @@
         panelState.minimized = parsed.minimized ?? false;
         panelState.settingsOpen = parsed.settingsOpen ?? false;
         panelState.filterGameEffects = parsed.filterGameEffects === true;
+        panelState.humanConquestKaChing = parsed.humanConquestKaChing === true;
         if (parsed.rivalMirvSoonPercent !== undefined) {
           panelState.rivalMirvSoonPercent = clampRivalMirvSoonPercent(parsed.rivalMirvSoonPercent);
         }
@@ -230,6 +232,7 @@
           sounds: panelState.sounds,
           filterGameEffects: panelState.filterGameEffects,
           selectedGameEffects: [...panelState.selectedGameEffects],
+          humanConquestKaChing: panelState.humanConquestKaChing,
           rivalMirvSoonPercent: panelState.rivalMirvSoonPercent,
         }),
       );
@@ -435,10 +438,53 @@
     for (let i = 0; i < count; i++) fn(i, i * interval);
   }
 
+  function playAllianceAcceptance(count) {
+    burst({
+      count,
+      interval: 0.055,
+      fn: (i, delay) =>
+        playTone({
+          type: "triangle",
+          startFreq: 260 + i * 140,
+          endFreq: 260 + i * 140 * 1.06,
+          volume: 0.09,
+          duration: 0.05,
+          delay,
+          attack: 0.002,
+          release: 0.03,
+        }),
+    });
+  }
+
   function bubbles(freqs, volume) {
     freqs.forEach((freq, i) => playTone({
       type: "sine", startFreq: freq, endFreq: freq * 1.35, volume, duration: 0.07, delay: i * 0.11,
     }));
+  }
+
+  // Short, inharmonic overtones mimic a struck coin.
+  function playCoin(freq, delay = 0, volume = 0.09) {
+    playTone({ type: "sine", startFreq: freq, volume, duration: 0.14, delay, attack: 0.001, release: 0.13 });
+    playTone({ type: "sine", startFreq: freq * 2.76, volume: volume * 0.45, duration: 0.07, delay, attack: 0.001, release: 0.065 });
+    if (freq * 5.4 < 15000) {
+      playTone({ type: "sine", startFreq: freq * 5.4, volume: volume * 0.2, duration: 0.035, delay, attack: 0.001, release: 0.03 });
+    }
+  }
+
+  function playGoldBar(freq, delay = 0, volume = 0.11) {
+    playTone({ type: "sine", startFreq: freq, volume, duration: 0.42, delay, attack: 0.002, release: 0.4 });
+    playTone({ type: "sine", startFreq: freq * 2.4, volume: volume * 0.35, duration: 0.22, delay, attack: 0.002, release: 0.2 });
+    playTone({ type: "sine", startFreq: freq * 3.9, volume: volume * 0.18, duration: 0.12, delay, attack: 0.002, release: 0.11 });
+  }
+
+  function playDisconnect(spacing) {
+    const note = (start, end, volume, delay, duration, release) => playTone({
+      type: "sine", startFreq: start, endFreq: end,
+      volume, delay, duration, attack: 0.003, release,
+    });
+    note(660, 620, 0.1, 0, 0.12, 0.08);
+    note(520, 480, 0.09, spacing, 0.12, 0.08);
+    note(390, 350, 0.08, spacing * 2, 0.15, 0.1);
   }
 
   const SOUNDS = {
@@ -572,21 +618,7 @@
       });
     },
     allianceRequestAccepted() {
-      burst({
-        count: 5,
-        interval: 0.055,
-        fn: (i, d) =>
-          playTone({
-            type: "triangle",
-            startFreq: 260 + i * 140,
-            endFreq: 260 + i * 140 * 1.06,
-            volume: 0.09,
-            duration: 0.05,
-            delay: d,
-            attack: 0.002,
-            release: 0.03,
-          }),
-      });
+      playAllianceAcceptance(5);
     },
     allianceRequestRejected() {
       burst({
@@ -638,66 +670,10 @@
       });
     },
     allyDisconnected() {
-      playTone({
-        type: "sine",
-        startFreq: 660,
-        endFreq: 620,
-        volume: 0.1,
-        duration: 0.12,
-        attack: 0.003,
-        release: 0.08,
-      });
-      playTone({
-        type: "sine",
-        startFreq: 520,
-        endFreq: 480,
-        volume: 0.09,
-        duration: 0.12,
-        delay: 0.14,
-        attack: 0.003,
-        release: 0.08,
-      });
-      playTone({
-        type: "sine",
-        startFreq: 390,
-        endFreq: 350,
-        volume: 0.08,
-        duration: 0.15,
-        delay: 0.28,
-        attack: 0.003,
-        release: 0.1,
-      });
+      playDisconnect(0.14);
     },
     neighborDisconnected() {
-      playTone({
-        type: "triangle",
-        startFreq: 495,
-        endFreq: 465,
-        volume: 0.11,
-        duration: 0.12,
-        attack: 0.003,
-        release: 0.08,
-      });
-      playTone({
-        type: "triangle",
-        startFreq: 390,
-        endFreq: 360,
-        volume: 0.1,
-        duration: 0.12,
-        delay: 0.14,
-        attack: 0.003,
-        release: 0.08,
-      });
-      playTone({
-        type: "triangle",
-        startFreq: 290,
-        endFreq: 260,
-        volume: 0.09,
-        duration: 0.15,
-        delay: 0.28,
-        attack: 0.003,
-        release: 0.1,
-      });
+      playDisconnect(0.19);
     },
     boatArrival() {
       playTone({
@@ -775,15 +751,16 @@
       playTone({ type: "sine", startFreq: 262, volume: 0.07, duration: 0.7, attack: 0.005, release: 0.55 });
     },
     canAffordHydrogen() {
-      playTone({ type: "sawtooth", startFreq: 392, volume: 0.07, duration: 0.12, attack: 0.012 });
-      playTone({ type: "sawtooth", startFreq: 523, volume: 0.08, duration: 0.3, delay: 0.13, attack: 0.012, release: 0.15 });
+      playCoin(1760);
+      playCoin(2349, 0.09);
     },
     canAffordMirv() {
-      playTone({ type: "sawtooth", startFreq: 392, volume: 0.07, duration: 0.1, attack: 0.012 });
-      playTone({ type: "sawtooth", startFreq: 392, volume: 0.07, duration: 0.1, delay: 0.12, attack: 0.012 });
-      playTone({ type: "sawtooth", startFreq: 523, volume: 0.07, duration: 0.12, delay: 0.24, attack: 0.012 });
-      playTone({ type: "sawtooth", startFreq: 784, volume: 0.08, duration: 0.4, delay: 0.38, attack: 0.012, release: 0.2 });
-      playTone({ type: "triangle", startFreq: 196, volume: 0.12, duration: 0.5, delay: 0.38, attack: 0.012, release: 0.2 });
+      playCoin(1760);
+      playCoin(2349, 0.09);
+      playCoin(1760, 0.22, 0.08);
+      playCoin(2349, 0.31, 0.085);
+      playCoin(3136, 0.4);
+      playGoldBar(523, 0.4, 0.12);
     },
     rivalMirvSoon() {
       playTone({ type: "sawtooth", startFreq: 2000, endFreq: 300, volume: 0.05, duration: 0.25 });
@@ -805,15 +782,12 @@
       }
     },
     allianceRenewRequest() {
-      for (const d of [0, 0.13]) {
-        playTone({ type: "sine", startFreq: 660, volume: 0.075, duration: 0.12, delay: d, release: 0.11 });
-        playTone({ type: "sine", startFreq: 1320, volume: 0.045, duration: 0.18, delay: d + 0.02, release: 0.16 });
-      }
+      playAllianceAcceptance(3);
     },
     allyTargetRequest() {
-      playTone({ type: "sine", startFreq: 880, volume: 0.1, duration: 0.06 });
-      playTone({ type: "sine", startFreq: 880, endFreq: 1760, volume: 0.1, duration: 0.16, delay: 0.09 });
-      playTone({ type: "square", startFreq: 1760, volume: 0.04, duration: 0.03, delay: 0.27, attack: 0.002, release: 0.02 });
+      playTone({ type: "sine", startFreq: 740, volume: 0.12, duration: 0.05 });
+      playTone({ type: "sine", startFreq: 740, volume: 0.12, duration: 0.05, delay: 0.067 });
+      playTone({ type: "sine", startFreq: 988, volume: 0.1, duration: 0.083, delay: 0.136, release: 0.05 });
     },
     donationReceived(kind) {
       const notes = kind === "gold" ? [1047, 1319, 1568] : [523, 659, 784];
@@ -821,13 +795,19 @@
         type: "triangle", startFreq: freq, duration: i === 2 ? 0.14 : 0.06, delay: i * 0.07, release: i === 2 ? 0.1 : 0.04,
       }));
     },
+    // The clicks mimic a latch closing and opening.
     embargo() {
-      playTone({ type: "sine", startFreq: 1200, endFreq: 700, volume: 0.16, duration: 0.18 });
-      playTone({ type: "sine", startFreq: 300, duration: 0.16, delay: 0.2, release: 0.12 });
+      playTone({ type: "triangle", startFreq: 659, volume: 0.12, duration: 0.09, attack: 0.003, release: 0.05 });
+      playTone({ type: "triangle", startFreq: 440, volume: 0.12, duration: 0.1, delay: 0.1, attack: 0.003, release: 0.06 });
+      playTone({ type: "square", startFreq: 180, endFreq: 170, volume: 0.06, duration: 0.03, delay: 0.22, attack: 0.001, release: 0.02 });
+      playTone({ type: "triangle", startFreq: 110, volume: 0.16, duration: 0.09, delay: 0.22, attack: 0.002, release: 0.08 });
     },
     embargoLifted() {
-      playTone({ type: "sine", startFreq: 300, duration: 0.16, release: 0.12 });
-      playTone({ type: "sine", startFreq: 700, endFreq: 1200, volume: 0.16, duration: 0.18, delay: 0.18 });
+      playTone({ type: "square", startFreq: 180, endFreq: 190, volume: 0.06, duration: 0.03, attack: 0.001, release: 0.02 });
+      playTone({ type: "triangle", startFreq: 110, volume: 0.12, duration: 0.06, attack: 0.002, release: 0.05 });
+      playTone({ type: "triangle", startFreq: 440, volume: 0.12, duration: 0.09, delay: 0.1, attack: 0.003, release: 0.05 });
+      playTone({ type: "triangle", startFreq: 659, volume: 0.12, duration: 0.15, delay: 0.2, attack: 0.003, release: 0.1 });
+      playTone({ type: "sine", startFreq: 1319, volume: 0.03, duration: 0.15, delay: 0.2, attack: 0.003, release: 0.12 });
     },
     weakNeighbor() {
       for (let i = 0; i < 6; i++) {
@@ -963,6 +943,11 @@
   const HEAVY_ATTACK_SHARE = 1;
   const landAttackState = { seen: new Set(), frameTick: null, ourAttackTicks: new Map(), heavyAttackers: new Set() };
 
+  function attackedRecently(game, id) {
+    const startedAt = landAttackState.ourAttackTicks.get(id);
+    return startedAt !== undefined && game.ticks() - startedAt < ALERT_FRAME_WINDOW_TICKS;
+  }
+
   function handleLandAttackNotifications(game, updates) {
     const state = landAttackState;
     const me = game.myPlayer();
@@ -990,8 +975,7 @@
       if (state.seen.has(attack.id) || attack.retreating) continue;
       const attacker = lookupPlayer(game, attack.attackerID);
       if (attacker?.type?.() === PlayerType.Bot || (attacker && me.isFriendly?.(attacker))) continue;
-      const ourAttack = state.ourAttackTicks.get(attack.attackerID);
-      const retaliation = ourAttack !== undefined && tick - ourAttack < ALERT_FRAME_WINDOW_TICKS;
+      const retaliation = attackedRecently(game, attack.attackerID);
       const frame = !inCooldown && !retaliation && attack.troops >= myTroops * ALERT_FRAME_MIN_SHARE;
       if (frame) state.frameTick = tick;
       const heavy = attack.troops >= myTroops * HEAVY_ATTACK_SHARE;
@@ -1243,7 +1227,9 @@
         const nearby = [];
         for (const [id, event] of events) {
           if (pending?.get(id) === event) pending.delete(id);
-          if (landNeighbors.has(id) && Date.now() - event.at <= BORDER_ALERT_MAX_AGE_MS) nearby.push(id);
+          if (!landNeighbors.has(id) || Date.now() - event.at > BORDER_ALERT_MAX_AGE_MS) continue;
+          if (borderAlertSkip[sound]?.(game, id)) borderAlertHeard[sound]?.([id]);
+          else nearby.push(id);
         }
         if (pending && !pending.size) state.pending.delete(sound);
         if (nearby.length && isSoundEnabled(sound)) {
@@ -1391,6 +1377,10 @@
   const borderAlertHeard = {
     weakNeighbor: (ids) => ids.forEach((id) => weakNeighborState.heard.add(id)),
   };
+  // An attack can start while the border query is pending.
+  const borderAlertSkip = {
+    weakNeighbor: attackedRecently,
+  };
 
   function handleWeakNeighborNotifications(game) {
     const me = game.myPlayer();
@@ -1408,7 +1398,8 @@
       const wasWeak = weakNeighborState.weak.has(id);
       if (troops / max > (wasWeak ? WEAK_NEIGHBOR_RECOVERED_RATIO : WEAK_NEIGHBOR_RATIO)) continue;
       let askedAt = weakNeighborState.weak.get(id) ?? -Infinity;
-      if (resyncing) weakNeighborState.heard.add(id);
+      // Suppress the alert until recovery, even after the retaliation window expires.
+      if (resyncing || attackedRecently(game, id)) weakNeighborState.heard.add(id);
       if (!weakNeighborState.heard.has(id) && now - askedAt >= WEAK_NEIGHBOR_RECHECK_MS) {
         queueBorderAlert("weakNeighbor", id);
         askedAt = now;
@@ -1685,7 +1676,8 @@
     const panel = document.querySelector("control-panel");
     const bus = game && panel?.game === game ? panel.eventBus : null;
     const useMixer = typeof mixer?.play === "function";
-    const target = panelState.filterGameEffects && game ? (useMixer ? mixer : bus) : null;
+    const hooked = panelState.filterGameEffects || panelState.humanConquestKaChing;
+    const target = hooked && game ? (useMixer ? mixer : bus) : null;
     if (target === filterTarget) return;
     releaseFilter?.();
     filterTarget = null;
@@ -1697,7 +1689,13 @@
     let active = true;
     function filtered(...args) {
       const cue = useMixer ? args[0] : args[0]?.effect;
-      if (active && gameEffects.has(cue) && !panelState.selectedGameEffects.has(cue)) return;
+      if (!active || !gameEffects.has(cue)) return original.apply(this, args);
+      // Keep human conquest independently selectable when it uses ka-ching.
+      if (panelState.filterGameEffects && !panelState.selectedGameEffects.has(cue)) return;
+      if (cue === "conquered" && panelState.humanConquestKaChing) {
+        // The bus looks up listeners by event.constructor.
+        args[0] = useMixer ? "ka-ching" : Object.assign(Object.create(Object.getPrototypeOf(args[0])), args[0], { effect: "ka-ching" });
+      }
       return original.apply(this, args);
     }
     target[method] = filtered;
@@ -1772,7 +1770,7 @@
         donationReceived: "A player sent you troops or gold; gold plays an octave higher. Nations are silent.",
         embargo: "A human player stopped trading with you. Nations are silent, and so is the automatic embargo from a player you are attacking.",
         embargoLifted: "A human player who embargoed you trades with you again (the embargo sound in reverse). Nations are silent, and so is the end of the automatic embargo from a player you attacked.",
-        weakNeighbor: "A human or Nation sharing a land border with you is at or below 15% of their max troops. Once per player, until they recover above 20%.",
+        weakNeighbor: "A human or Nation sharing a land border with you is at or below 15% of their max troops. Once per player, until they recover above 20%. Silent for players you attacked in the last 15 seconds.",
         spawnReminder: "Three seconds before the spawn phase ends, if you have not chosen a spawn. Not in singleplayer or random-spawn games.",
         matchCountdown: "In a match with a time limit, a falling note at 5, 4, 3 and 2 seconds before time runs out, then a low octave on the last second. Preview plays the whole countdown.",
         enemyMissileSiloIncrease: "Alerts only when a connected human who is not your teammate (allies included) builds past the highest total silo levels among those players. Counts each silo's level, and one per silo under construction; smaller totals, ties and reconnects are silent.",
@@ -2046,6 +2044,21 @@
           font-size: 11px;
           color: #9ca3af;
         }
+        #ofio-audio-panel .ofio-audio-inline-option {
+          display: flex;
+          align-items: center;
+          gap: 4px;
+          font-size: 11px;
+          color: #9ca3af;
+          white-space: nowrap;
+          cursor: pointer;
+        }
+        #ofio-audio-panel .ofio-audio-inline-option input[type="checkbox"] {
+          width: 14px;
+          height: 14px;
+          margin: 0;
+          cursor: pointer;
+        }
         #ofio-audio-panel .ofio-audio-preview-btn {
           padding: 2px 6px;
           border: 1px solid #4b5563;
@@ -2087,6 +2100,7 @@
             <p>Set Master Volume and Sound Effects above zero in OpenFront to hear your choices.</p>
             ${[...gameEffects].map(([key, label]) => `<div class="ofio-audio-sound-row">
               <label class="ofio-audio-toggle-label"><input type="checkbox" data-game-effect="${key}" ${panelState.selectedGameEffects.has(key) ? "checked" : ""}>${label}</label>
+              ${key === "conquered" ? `<label class="ofio-audio-inline-option" title="Play ka-ching instead of the battle cue. Works with the filter on or off."><input type="checkbox" id="ofio-human-conquest-ka-ching" aria-label="Play ka-ching when you conquer a human player" ${panelState.humanConquestKaChing ? "checked" : ""}>ka-ching</label>` : ""}
               <button type="button" class="ofio-audio-preview-btn" data-preview-effect="${key}" title="Preview ${label}" aria-label="Preview ${label}">▶</button>
             </div>`).join("")}
           </details>
@@ -2228,6 +2242,11 @@
       syncGameEffectFilter(findGame());
       saveSettings();
     });
+    panel.querySelector("#ofio-human-conquest-ka-ching").addEventListener("change", (event) => {
+      panelState.humanConquestKaChing = event.target.checked;
+      syncGameEffectFilter(findGame());
+      saveSettings();
+    });
     panel.querySelectorAll("[data-game-effect]").forEach((input) => {
       input.addEventListener("change", () => {
         const key = input.dataset.gameEffect;
@@ -2255,7 +2274,9 @@
 
     panel.querySelectorAll(".ofio-audio-preview-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (btn.dataset.previewEffect) return previewGameEffect(btn.dataset.previewEffect);
+        const effect = btn.dataset.previewEffect;
+        if (effect === "conquered" && panelState.humanConquestKaChing) return previewGameEffect("ka-ching");
+        if (effect) return previewGameEffect(effect);
         const soundKey = btn.dataset.sound;
         if (soundKey && SOUNDS[soundKey]) {
           SOUNDS[soundKey](btn.dataset.variant);
