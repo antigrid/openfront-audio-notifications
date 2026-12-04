@@ -5,7 +5,7 @@ Hear when a nuke is headed your way, an ally needs an answer, or your transport 
 ## Get started
 
 1. Install a userscript manager in your browser, such as Tampermonkey for Chrome or Edge, or Violentmonkey for Firefox.
-2. Open [OpenFront Audio Notifications](https://raw.githubusercontent.com/antigrid/openfront-audio-notifications/main/openfront-audio-notifications.user.js) and click **Install**.
+2. On the [Greasy Fork listing](https://greasyfork.org/en/scripts/563151-openfront-io-audio-notifications), click **Install this script** and confirm in your userscript manager.
 3. Open or reload [OpenFront](https://openfront.io) and click anywhere on the page to unlock sound. The script also works on openfront.dev.
 4. In the **🔊 Audio** panel, click **⚙** and press **▶** beside an alert to hear it. Use the checkboxes to choose your alerts and the slider to set their volume.
 
@@ -44,12 +44,12 @@ To hear *ka-ching* when you conquer a human player, check **ka-ching** beside **
 <summary>See the in-game panel</summary>
 
 <p>
-  <img src="assets/screenshots/audio-panel-01-sound-effects-and-threats.png" width="220" alt="Volume, built-in sound effects and incoming threats">
-  <img src="assets/screenshots/audio-panel-02-rivals-communication-troops-and-gold.png" width="220" alt="Rival alerts, communication, troops and gold">
-  <img src="assets/screenshots/audio-panel-03-alliance-events.png" width="220" alt="Alliance alerts">
-  <img src="assets/screenshots/audio-panel-04-ships-and-game-events.png" width="220" alt="Ship alerts and game events">
+  <img src="https://raw.githubusercontent.com/antigrid/openfront-audio-notifications/main/assets/screenshots/audio-panel-01-sound-effects-and-threats.png" width="220" alt="Volume, built-in sound effects and incoming threats">
+  <img src="https://raw.githubusercontent.com/antigrid/openfront-audio-notifications/main/assets/screenshots/audio-panel-02-rivals-communication-troops-and-gold.png" width="220" alt="Rival alerts, communication, troops and gold">
+  <img src="https://raw.githubusercontent.com/antigrid/openfront-audio-notifications/main/assets/screenshots/audio-panel-03-alliance-events.png" width="220" alt="Alliance alerts">
+  <img src="https://raw.githubusercontent.com/antigrid/openfront-audio-notifications/main/assets/screenshots/audio-panel-04-ships-and-game-events.png" width="220" alt="Ship alerts and game events">
 </p>
 
 </details>
 
-[MIT License](LICENSE)
+[MIT License](https://github.com/antigrid/openfront-audio-notifications/blob/main/LICENSE)
