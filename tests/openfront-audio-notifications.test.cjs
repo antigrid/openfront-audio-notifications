@@ -18,7 +18,8 @@ function player(id, smallID, options = {}) {
   return {
     data: {
       id, smallID, type: "HUMAN", alive: true, spawned: true, troops: 50, alliances: [], units: [],
-      incomingAttacks: [], outgoingAttacks: [], gold: 0, prices: { "Hydrogen Bomb": 5_000_000, MIRV: 25_000_000 },
+      incomingAttacks: [], outgoingAttacks: [], gold: 0,
+      prices: { "Hydrogen Bomb": 5_000_000, MIRV: 25_000_000, "Missile Silo": 1_000_000 },
       priceQueries: 0, ...options,
     },
     gold() { return BigInt(this.data.gold); },
@@ -104,7 +105,7 @@ const OFF_BY_DEFAULT = [
   "allyTargetRequest", "canAffordHydrogen",
 ];
 
-function harness(t, { recordSounds = true, audioState = "running", savedSettings, defaults = false } = {}) {
+function harness(t, { recordSounds = true, audioState = "running", savedSettings, defaults = false, gameSettings = {} } = {}) {
   if (!defaults) {
     const on = Object.fromEntries(OFF_BY_DEFAULT.map((key) => [key, true]));
     savedSettings = { ...savedSettings, sounds: { ...on, ...savedSettings?.sounds } };
@@ -147,6 +148,7 @@ function harness(t, { recordSounds = true, audioState = "running", savedSettings
   const originalUpdate = game.update;
   w.document.querySelector("control-panel").game = game;
   if (savedSettings) w.localStorage.setItem("ofio-audio-notifications-settings", JSON.stringify(savedSettings));
+  for (const [key, value] of Object.entries(gameSettings)) w.localStorage.setItem(key, value);
   w.eval(recordSounds ? code : source);
   const api = w.__audioTest;
   const heard = [];
@@ -210,7 +212,10 @@ test("every configurable sound previews, even with alerts off; volume 0 is silen
   const h = harness(t, { recordSounds: false });
   const doc = h.w.document;
   doc.querySelector("#ofio-audio-master-toggle").click();
-  for (const toggle of doc.querySelectorAll("input[data-sound]:checked")) toggle.click();
+  // Indeterminate boxes need two clicks to turn off.
+  for (const toggle of doc.querySelectorAll("input[data-sound]:checked")) {
+    while (toggle.checked) toggle.click();
+  }
   const saved = JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings"));
   assert.equal(saved.enabled, false);
   assert.ok(Object.values(saved.sounds).every((enabled) => !enabled));
@@ -375,6 +380,144 @@ test("quick chat and emoji sound for humans, not for Nations or our own messages
   h.advance(1000);
   h.update({ 11: [{ emoji: { recipientID: 1, senderID: 2 } }] });
   assert.deepEqual(h.heard, ["chat", "chat"]);
+});
+
+function playGameAlertEvents(h) {
+  h.me.data.alliances = [{ id: 7, other: "other", expiresAt: h.game.tick + 299 }];
+  h.update({
+    4: [{ playerID: 1, isFrom: true, recipient: "enemy" }],
+    5: [{ recipientID: 1, requestorID: 2 }],
+    6: [{ request: { requestorID: 1, recipientID: 3 }, accepted: true }, { request: { requestorID: 1, recipientID: 2 }, accepted: false }],
+    7: [{ traitorID: 3, betrayedID: 1 }],
+    14: [incoming(4, 1), incoming(5, 2), incoming(7, 3), incoming(8, 4)],
+  });
+}
+const GAME_ALERT_KEYS = [
+  "mirv", "nuke", "hydrogenBomb", "chat", "allianceRequest",
+  "allianceRequestAccepted", "allianceRequestRejected", "allianceExpiringSoon", "betrayed",
+];
+
+test("userscript cues play when OpenFront's Master or Alerts volume is zero", (t) => {
+  for (const gameSettings of [
+    {}, // Web Master defaults to zero without saved volumes.
+    { "settings.audio.master": "0.5", "settings.audio.alerts": "0" },
+    { "settings.audio.master": "0" },
+    { "settings.soundEffectsVolume": "0" }, // Legacy Alerts volume fallback.
+  ]) {
+    const h = harness(t, { gameSettings });
+    playGameAlertEvents(h);
+    assert.deepEqual(new Set(h.heard), new Set([...GAME_ALERT_KEYS, "navalInvasion"]), JSON.stringify(gameSettings));
+  }
+});
+
+test("audible built-in alerts suppress duplicate userscript cues", (t) => {
+  for (const [gameSettings, desktop] of [
+    [{ "settings.audio.master": "0.5" }, false],
+    [{ "settings.backgroundMusicVolume": "0.3" }, false], // A saved volume makes web Master default above zero.
+    [{}, true], // Desktop defaults to audible.
+  ]) {
+    const h = harness(t, { gameSettings });
+    if (desktop) h.w.openfrontDesktop = {};
+    playGameAlertEvents(h);
+    // OpenFront has no naval warning audio.
+    assert.deepEqual(h.heard, ["navalInvasion"], JSON.stringify(gameSettings));
+  }
+});
+
+test("with built-in alerts audible, checkboxes cycle from indeterminate to always on to off", (t) => {
+  const audible = { "settings.audio.master": "0.5" };
+  const h = harness(t, { gameSettings: audible, savedSettings: { withGameAlert: ["nuke", "landAttack"] } });
+  const doc = h.w.document;
+  const box = (key) => doc.querySelector(`input[data-sound="${key}"]`);
+  const warned = (key) => !box(key).closest("label").querySelector(".ofio-audio-game-dup").hidden;
+  const mixed = [...doc.querySelectorAll("input[data-sound]")].filter((input) => input.indeterminate);
+  assert.deepEqual(new Set(mixed.map((input) => input.dataset.sound)), new Set(GAME_ALERT_KEYS.filter((key) => key !== "nuke")));
+  assert.equal(doc.querySelectorAll(".ofio-audio-game-dup").length, GAME_ALERT_KEYS.length);
+  assert.ok(warned("mirv") && !warned("nuke"));
+  assert.ok(box("nuke").checked && !box("nuke").indeterminate);
+  playGameAlertEvents(h);
+  assert.deepEqual(h.heard, ["nuke", "navalInvasion"]);
+
+  const saved = () => JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings"));
+  box("betrayed").click();
+  assert.ok(box("betrayed").checked && !box("betrayed").indeterminate && !warned("betrayed"));
+  assert.deepEqual(saved().withGameAlert, ["nuke", "betrayed"]);
+  h.advance(1000);
+  h.update({ 7: [{ traitorID: 2, betrayedID: 1 }] });
+  assert.deepEqual(h.heard.slice(2), ["betrayed"]);
+
+  box("betrayed").click();
+  assert.ok(!box("betrayed").checked && !box("betrayed").indeterminate && !warned("betrayed"));
+  assert.equal(saved().sounds.betrayed, false);
+  box("betrayed").click();
+  assert.ok(box("betrayed").indeterminate && warned("betrayed"));
+  assert.equal(saved().sounds.betrayed, true);
+  assert.deepEqual(saved().withGameAlert, ["nuke"]);
+
+  box("navalInvasion").click();
+  assert.ok(!box("navalInvasion").checked && !box("navalInvasion").indeterminate);
+
+  const fresh = harness(t, { gameSettings: audible, defaults: true });
+  const freshMixed = [...fresh.w.document.querySelectorAll("input[data-sound]")].filter((input) => input.indeterminate);
+  assert.equal(freshMixed.length, GAME_ALERT_KEYS.length);
+});
+
+test("alert checkboxes follow OpenFront's Alerts volume", (t) => {
+  const h = harness(t, { defaults: true, gameSettings: { "settings.audio.master": "1", "settings.audio.alerts": "0" } });
+  const doc = h.w.document;
+  const box = (key) => doc.querySelector(`input[data-sound="${key}"]`);
+  const warned = (key) => !box(key).closest("label").querySelector(".ofio-audio-game-dup").hidden;
+  for (const key of GAME_ALERT_KEYS) {
+    assert.ok(box(key).checked && !box(key).indeterminate && !warned(key), key);
+  }
+  box("chat").click();
+  assert.ok(!box("chat").checked && !box("chat").indeterminate);
+  box("chat").click();
+  assert.ok(box("chat").checked && !box("chat").indeterminate && !warned("chat"));
+  assert.deepEqual(JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings")).withGameAlert, []);
+
+  h.w.localStorage.setItem("settings.audio.alerts", "0.6");
+  h.poll();
+  assert.ok(box("chat").indeterminate && warned("chat"));
+  h.w.localStorage.setItem("settings.audio.alerts", "0");
+  h.poll();
+  assert.ok(box("chat").checked && !box("chat").indeterminate && !warned("chat"));
+});
+
+test("live mixer audibility takes priority over saved settings", (t) => {
+  for (const [volume, expected] of [[0.4, ["nuke"]], [0, ["nuke"]], [0.4, []]]) {
+    const h = harness(t, { gameSettings: { "settings.audio.master": "1" } });
+    const audible = expected.length === 0;
+    h.w.OpenFrontAPI = { soundManager: { mixer: { isAudible: () => audible, volumeFor: () => volume } } };
+    h.update({ 14: [incoming(5, 1)] });
+    assert.deepEqual(h.heard, expected);
+  }
+});
+
+test("userscript cues play when OpenFront mutes Alerts in the background", (t) => {
+  const muted = { "settings.audio.master": "1", "settings.audio.muteOnBlur": "true", "settings.audio.alertsWhenUnfocused": "false" };
+  for (const [gameSettings, focused, expected] of [
+    [muted, false, ["nuke"]],
+    [muted, true, []],
+    [{ ...muted, "settings.audio.alertsWhenUnfocused": "true" }, false, []],
+    [{ ...muted, "settings.audio.muteOnBlur": "false" }, false, []],
+  ]) {
+    const h = harness(t, { gameSettings });
+    h.w.document.hasFocus = () => focused;
+    Object.defineProperty(h.w.document, "hidden", { configurable: true, get: () => !focused });
+    h.update({ 14: [incoming(5, 1)] });
+    assert.deepEqual(h.heard, expected, JSON.stringify({ gameSettings, focused }));
+  }
+});
+
+test("userscript cues still play for emoji with Emojis off and requests from current allies", (t) => {
+  const h = harness(t, { gameSettings: { "settings.audio.master": "1", "settings.emojis": "false" } });
+  h.enemy.isAlliedWith = (other) => other === h.me;
+  h.update({ 5: [{ recipientID: 1, requestorID: 2 }], 11: [{ emoji: { recipientID: 1, senderID: 3 } }] });
+  assert.deepEqual(h.heard, ["chat", "allianceRequest"]);
+  h.advance(1000);
+  h.update({ 4: [{ playerID: 1, isFrom: true, recipient: "other" }], 11: [{ emoji: { recipientID: 1, senderID: 3 } }] });
+  assert.deepEqual(h.heard, ["chat", "allianceRequest"]);
 });
 
 test("alliance expiry warns once per expiry tick for a given partner ID", (t) => {
@@ -712,8 +855,9 @@ test("Doomsday Clock: the warning sounds when we are flagged, the decay bell onc
   assert.deepEqual(late.heard, ["doomsdayDecay"]);
 });
 
-test("can afford: gold reaching the hydrogen bomb or MIRV price sounds once, and again only after falling below 90%", async (t) => {
+test("with a silo, gold alerts trigger at the bomb price and rearm below 80%", async (t) => {
   const h = harness(t);
+  h.me.data.units = [silo()];
   const gold = (amount) => { h.me.data.gold = amount; h.advance(100); h.update(); };
   h.me.data.gold = 6_000_000;
   h.update();
@@ -722,16 +866,16 @@ test("can afford: gold reaching the hydrogen bomb or MIRV price sounds once, and
   const initialQuoteRequests = h.me.data.priceQueries;
   gold(6_000_000);
   assert.deepEqual(h.heard, [], "gold we already held when the price arrived is the baseline");
-  gold(4_000_000);
+  gold(3_999_999);
   gold(4_999_999);
   assert.deepEqual(h.heard, []);
   gold(5_000_000);
   assert.deepEqual(h.heard, ["canAffordHydrogen"]);
   h.advance(3000);
-  gold(4_600_000); // above the reset threshold
+  gold(4_000_000); // Exactly 80% keeps the alert latched.
   gold(5_100_000);
   assert.equal(h.heard.length, 1);
-  gold(4_400_000);
+  gold(3_999_999);
   gold(5_000_000);
   assert.deepEqual(h.heard, ["canAffordHydrogen", "canAffordHydrogen"]);
   gold(25_000_000);
@@ -739,8 +883,86 @@ test("can afford: gold reaching the hydrogen bomb or MIRV price sounds once, and
   assert.equal(h.me.data.priceQueries, initialQuoteRequests, "game ticks reuse the current worker quotes");
 });
 
+test("without a silo, gold alerts trigger and rearm against the combined cost", async (t) => {
+  const h = harness(t);
+  const gold = (amount) => { h.me.data.gold = amount; h.update(); };
+  await flushAsync();
+  h.me.data.prices["Missile Silo"] = 2_000_000;
+  h.advance(5000);
+  h.update();
+  await flushAsync();
+  gold(6_999_999);
+  assert.deepEqual(h.heard, []);
+  gold(7_000_000);
+  assert.deepEqual(h.heard, ["canAffordHydrogen"]);
+  h.advance(3000);
+  gold(5_600_000);
+  gold(7_000_000);
+  assert.equal(h.heard.length, 1, "exactly 80% does not reset the alert");
+  gold(5_599_999);
+  gold(7_000_000);
+  gold(26_999_999);
+  assert.deepEqual(h.heard, ["canAffordHydrogen", "canAffordHydrogen"]);
+  gold(27_000_000);
+  assert.deepEqual(h.heard.slice(2), ["canAffordMirv"]);
+  h.advance(3000);
+  gold(21_600_000);
+  gold(27_000_000);
+  assert.equal(h.heard.length, 3, "exactly 80% does not reset the MIRV alert");
+  gold(21_599_999);
+  gold(27_000_000);
+  assert.deepEqual(h.heard.slice(3), ["canAffordMirv"]);
+});
+
+test("gold alerts omit silo cost from construction until the last silo is lost", async (t) => {
+  const h = harness(t);
+  await flushAsync();
+  h.update();
+  h.me.data.units = [silo(1, true)];
+  h.me.data.gold = 5_000_000;
+  h.update();
+  assert.deepEqual(h.heard, ["canAffordHydrogen"]);
+  h.me.data.units[0].isActive = () => false;
+  h.me.data.gold = 25_000_000;
+  h.update();
+  assert.equal(h.heard.length, 1);
+  h.me.data.gold = 26_000_000;
+  h.update();
+  assert.deepEqual(h.heard.slice(1), ["canAffordMirv"]);
+});
+
+test("gold alerts require an enabled, quoted silo when you lack one", async (t) => {
+  const h = harness(t);
+  h.game.disabledUnits = ["Missile Silo"];
+  await flushAsync();
+  h.update();
+  h.me.data.gold = 30_000_000;
+  h.update();
+  assert.deepEqual(h.heard, []);
+
+  const buildables = h.me.buildables.bind(h.me);
+  h.me.buildables = (tile, types) => buildables(tile, types.filter((type) => type !== "Missile Silo"));
+  h.advance(5000);
+  h.update();
+  await flushAsync();
+  h.game.disabledUnits = [];
+  h.me.data.gold = 0;
+  h.update();
+  h.me.data.gold = 30_000_000;
+  h.update();
+  assert.deepEqual(h.heard, [], "a missing quote cannot reuse the previous silo price");
+
+  h.me.data.units = [silo()];
+  h.me.data.gold = 0;
+  h.update();
+  h.me.data.gold = 25_000_000;
+  h.update();
+  assert.deepEqual(h.heard, ["canAffordHydrogen", "canAffordMirv"]);
+});
+
 test("can afford follows the MIRV price as it rises, and is silent for a disabled unit", async (t) => {
   const h = harness(t);
+  h.me.data.units = [silo()];
   const gold = (amount) => { h.me.data.gold = amount; h.advance(100); h.update(); };
   await flushAsync();
   gold(0);
@@ -790,7 +1012,7 @@ test("rival MIRV: a rival's gold sounds at the chosen share of the price, then a
   h.enemy.data.gold = 26_000_000;
   scan();
   assert.equal(h.heard.length, 2);
-  h.enemy.data.gold = 1_000_000;
+  h.enemy.data.gold = 20_000_000; // Below both rival MIRV reset thresholds.
   h.advance(5000);
   scan();
   h.enemy.data.gold = 25_000_000;

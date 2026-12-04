@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenFront.io - Audio Notifications
 // @namespace    https://github.com/antigrid/openfront-audio-notifications
-// @version      0.1.1
+// @version      0.1.2
 // @description  Adds configurable audio alerts for OpenFront.io events (threats, messages, alliance/game status changes, and other in-game notifications).
 // @author       antigrid (Discord: webdev.js)
 // @match        https://*.openfront.io/*
@@ -54,9 +54,9 @@
     {
       name: "Incoming Threats",
       sounds: [
-        { key: "mirv", label: "MIRV" },
-        { key: "nuke", label: "Nuke" },
-        { key: "hydrogenBomb", label: "Hydrogen Bomb" },
+        { key: "mirv", label: "MIRV", gameAlert: true },
+        { key: "nuke", label: "Nuke", gameAlert: true },
+        { key: "hydrogenBomb", label: "Hydrogen Bomb", gameAlert: true },
         { key: "navalInvasion", label: "Naval Invasion" },
         { key: "landAttack", label: "Land Attack", variants: [["attack", "Attack"], ["heavy", "Heavy"]] },
         { key: "targeted", label: "Targeted by a Player" },
@@ -68,7 +68,7 @@
     {
       name: "Communication",
       sounds: [
-        { key: "chat", label: "Quick Chat & Emoji" },
+        { key: "chat", label: "Quick Chat & Emoji", gameAlert: true },
         { key: "allyTargetRequest", label: "Ally Target Request" },
       ],
     },
@@ -89,13 +89,13 @@
     {
       name: "Alliance Events",
       sounds: [
-        { key: "allianceRequest", label: "Alliance Request" },
+        { key: "allianceRequest", label: "Alliance Request", gameAlert: true },
         { key: "allianceRenewRequest", label: "Renewal Requested" },
-        { key: "allianceRequestAccepted", label: "Request Accepted" },
-        { key: "allianceRequestRejected", label: "Request Rejected" },
-        { key: "allianceExpiringSoon", label: "Expiring Soon" },
+        { key: "allianceRequestAccepted", label: "Request Accepted", gameAlert: true },
+        { key: "allianceRequestRejected", label: "Request Rejected", gameAlert: true },
+        { key: "allianceExpiringSoon", label: "Expiring Soon", gameAlert: true },
         { key: "allianceEnded", label: "Alliance Ended" },
-        { key: "betrayed", label: "Betrayed You" },
+        { key: "betrayed", label: "Betrayed You", gameAlert: true },
         { key: "neighborBetrayal", label: "Neighbor Betrayal" },
         { key: "allyDisconnected", label: "Ally Disconnected" },
         { key: "neighborDisconnected", label: "Neighbor Disconnected" },
@@ -126,6 +126,43 @@
     },
   ];
 
+  // Built-in counterparts come from SoundEffectController and EventsDisplay.
+  const GAME_ALERT_SOUNDS = new Set(SOUND_CATEGORIES.flatMap((category) => category.sounds)
+    .filter((sound) => sound.gameAlert).map((sound) => sound.key));
+
+  const GAME_DUP_TOOLTIP = "OpenFront is already playing its own sound for this, so this alert stays quiet. Click to hear both.";
+
+  function soundState(key) {
+    if (!panelState.sounds[key]) return "off";
+    return GAME_ALERT_SOUNDS.has(key) && !panelState.withGameAlert.has(key) ? "auto" : "on";
+  }
+
+  // Auto appears checked when game alerts are muted, so a click turns it off.
+  function nextSoundState(key, gameAudible) {
+    const state = soundState(key);
+    if (state === "off") return "auto";
+    return state === "auto" && gameAudible ? "on" : "off";
+  }
+
+  function showSoundState(toggle, gameAudible) {
+    const state = soundState(toggle.dataset.sound);
+    const mixed = state === "auto" && gameAudible;
+    toggle.checked = state !== "off";
+    toggle.indeterminate = mixed;
+    const warning = toggle.closest("label")?.querySelector(".ofio-audio-game-dup");
+    if (warning) warning.hidden = !mixed;
+  }
+
+  let shownGameAudible = null;
+  function refreshGameAlertBoxes() {
+    const gameAudible = gameAlertsAudible();
+    if (gameAudible === shownGameAudible) return;
+    shownGameAudible = gameAudible;
+    document.querySelectorAll("#ofio-audio-panel .ofio-audio-sound-toggle").forEach((toggle) => {
+      if (GAME_ALERT_SOUNDS.has(toggle.dataset.sound)) showSoundState(toggle, gameAudible);
+    });
+  }
+
   const RIVAL_MIRV_SOON_PERCENT = { default: 90, min: 50, max: 95 };
 
   function clampRivalMirvSoonPercent(value) {
@@ -143,6 +180,8 @@
     filterGameEffects: false,
     selectedGameEffects: new Set(["ka-ching"]),
     humanConquestKaChing: false,
+    // Opt-ins to play alongside built-in alerts.
+    withGameAlert: new Set(),
     rivalMirvSoonPercent: RIVAL_MIRV_SOON_PERCENT.default,
     sounds: {
       mirv: true,
@@ -197,6 +236,9 @@
         panelState.settingsOpen = parsed.settingsOpen ?? false;
         panelState.filterGameEffects = parsed.filterGameEffects === true;
         panelState.humanConquestKaChing = parsed.humanConquestKaChing === true;
+        if (Array.isArray(parsed.withGameAlert)) {
+          panelState.withGameAlert = new Set(parsed.withGameAlert.filter((key) => GAME_ALERT_SOUNDS.has(key)));
+        }
         if (parsed.rivalMirvSoonPercent !== undefined) {
           panelState.rivalMirvSoonPercent = clampRivalMirvSoonPercent(parsed.rivalMirvSoonPercent);
         }
@@ -233,6 +275,7 @@
           filterGameEffects: panelState.filterGameEffects,
           selectedGameEffects: [...panelState.selectedGameEffects],
           humanConquestKaChing: panelState.humanConquestKaChing,
+          withGameAlert: [...panelState.withGameAlert],
           rivalMirvSoonPercent: panelState.rivalMirvSoonPercent,
         }),
       );
@@ -845,6 +888,48 @@
     }
   }
 
+  const GAME_AUDIO_CHANNELS = ["master", "music", "effects", "alerts", "ambience", "interface"];
+  const GAME_AUDIO_KEYS = ["settings.backgroundMusicVolume", "settings.soundEffectsVolume",
+    ...GAME_AUDIO_CHANNELS.map((channel) => `settings.audio.${channel}`)];
+
+  function gameSetting(key) {
+    try {
+      return pageWindow.localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Without the live mixer, infer audibility from UserSettings.audioVolume
+  // and AudioMixer.focusFactor.
+  function gameAlertsAudible() {
+    try {
+      const mixer = pageWindow.OpenFrontAPI?.soundManager?.mixer;
+      if (typeof mixer?.isAudible === "function" && typeof mixer.volumeFor === "function") {
+        return mixer.isAudible("alerts") && mixer.volumeFor("alerts") > 0;
+      }
+    } catch (_) {}
+    const read = (key, fallback) => {
+      const value = parseFloat(gameSetting(key) || "");
+      return Number.isNaN(value) ? fallback : value;
+    };
+    const audible = (value) => Number.isFinite(value) && value > 0;
+    const chosenBefore = GAME_AUDIO_KEYS.some((key) => gameSetting(key) !== null);
+    const masterDefault = pageWindow.openfrontDesktop !== undefined || chosenBefore ? 0.9 : 0;
+    if (!audible(read("settings.audio.master", masterDefault)) ||
+      !audible(read("settings.audio.alerts", read("settings.soundEffectsVolume", 0.8)))) return false;
+    if (!document.hidden && document.hasFocus()) return true;
+    return gameSetting("settings.audio.muteOnBlur") !== "true" ||
+      gameSetting("settings.audio.alertsWhenUnfocused") !== "false";
+  }
+
+  // Pass gamePlays = false when OpenFront skips the cue for this event.
+  function requestAlertSound(key, cooldown, gamePlays = true) {
+    if (gamePlays && GAME_ALERT_SOUNDS.has(key) && !panelState.withGameAlert.has(key) &&
+      gameAlertsAudible()) return;
+    requestSound(key, cooldown);
+  }
+
   function isReplay(game) {
     try {
       return Boolean(game?.config?.()?.isReplay?.());
@@ -930,7 +1015,7 @@
       // An unknown owner must not silence an incoming transport warning.
       if (key === "navalInvasion" &&
         unitOwner(game, updates, event.unitID)?.type?.() === PlayerType.Bot) continue;
-      requestSound(key);
+      requestAlertSound(key);
     }
     if (threatState.processedUnitIds.size > 100) {
       threatState.processedUnitIds = new Set([...threatState.processedUnitIds].slice(-50));
@@ -1084,24 +1169,28 @@
     const chat = updates?.[GameUpdateType.DisplayChatEvent] ?? [];
     const emoji = updates?.[GameUpdateType.Emoji] ?? [];
     // For incoming quick chats, recipient is the sender's string ID.
-    if (chat.some((event) => event.playerID === id && event.isFrom && !isNation(game, event.recipient)) ||
-      emoji.some((event) => event.emoji?.recipientID === id && event.emoji?.senderID !== id &&
-        !isNation(game, event.emoji?.senderID))) {
-      requestSound("chat", 300);
+    const chatHeard = chat.some((event) => event.playerID === id && event.isFrom && !isNation(game, event.recipient));
+    const emojiHeard = emoji.some((event) => event.emoji?.recipientID === id && event.emoji?.senderID !== id &&
+      !isNation(game, event.emoji?.senderID));
+    // OpenFront's own cue skips emoji when its Emojis setting is off.
+    if (chatHeard || emojiHeard) {
+      requestAlertSound("chat", 300, chatHeard || gameSetting("settings.emojis") !== "false");
     }
   }
 
   function handleAllianceRequestNotifications(game, updates) {
     const id = game.myPlayer().smallID();
     for (const event of updates?.[GameUpdateType.AllianceRequest] ?? []) {
+      const requester = lookupPlayer(game, event.requestorID);
       if (event.recipientID === id && event.requestorID !== id && !isNation(game, event.requestorID) &&
-        lookupPlayer(game, event.requestorID)?.isAlive?.()) {
-        requestSound("allianceRequest", 300);
+        requester?.isAlive?.()) {
+        // OpenFront skips the knock for renewal requests.
+        requestAlertSound("allianceRequest", 300, !requester.isAlliedWith?.(game.myPlayer()));
       }
     }
     for (const event of updates?.[GameUpdateType.AllianceRequestReply] ?? []) {
       if (event.request?.requestorID === id && event.request.recipientID !== id) {
-        requestSound(event.accepted ? "allianceRequestAccepted" : "allianceRequestRejected", 300);
+        requestAlertSound(event.accepted ? "allianceRequestAccepted" : "allianceRequestRejected", 300);
       }
     }
   }
@@ -1142,7 +1231,7 @@
       if (!lookupPlayer(game, alliance.other)?.isAlive?.()) continue;
       if (allianceExpiringState.notifiedExpiries.get(alliance.other) === alliance.expiresAt) continue;
       allianceExpiringState.notifiedExpiries.set(alliance.other, alliance.expiresAt);
-      requestSound("allianceExpiringSoon", 1000);
+      requestAlertSound("allianceExpiringSoon", 1000);
     }
     for (const partner of allianceExpiringState.notifiedExpiries.keys()) {
       if (!activePartners.has(partner)) allianceExpiringState.notifiedExpiries.delete(partner);
@@ -1176,7 +1265,7 @@
       const betrayed = lookupPlayer(game, event.betrayedID);
       if (betrayed?.isTraitor?.() || betrayed?.isDisconnected?.()) continue;
       if (event.betrayedID === me.smallID()) {
-        requestSound("betrayed", 300);
+        requestAlertSound("betrayed", 300);
       } else {
         queueBorderAlert("neighborBetrayal", event.traitorID);
       }
@@ -1441,10 +1530,11 @@
     state.request = request;
     state.nextAt = now + NUKE_PRICE_REFRESH_MS;
     try {
-      const units = await me.buildables(undefined, [UnitType.HydrogenBomb, UnitType.MIRV]);
+      const units = await me.buildables(undefined, [UnitType.HydrogenBomb, UnitType.MIRV, UnitType.MissileSilo]);
       if (state.request !== request || game !== activeGame) return;
+      state.prices.clear();
       for (const unit of units ?? []) {
-        const price = Number(unit?.cost);
+        const price = Number(unit?.cost ?? NaN);
         if (Number.isFinite(price)) state.prices.set(unit.type, price);
       }
     } catch (error) {
@@ -1457,29 +1547,35 @@
     }
   }
 
-  function nukePrice(game, type) {
+  function quotedPrice(game, type) {
     if (game.config?.()?.isUnitDisabled?.(type)) return null;
     const price = nukePriceState.prices.get(type);
-    return price > 0 ? price : null;
+    return price >= 0 ? price : null;
   }
 
   // Avoid repeat alerts when gold fluctuates around a threshold.
-  const GOLD_REARM_RATIO = 0.9;
+  const GOLD_REARM_RATIO = 0.8;
+  const RIVAL_MIRV_REARM_RATIO = 0.9;
   const CAN_AFFORD_SOUNDS = [[UnitType.HydrogenBomb, "canAffordHydrogen"], [UnitType.MIRV, "canAffordMirv"]];
   const canAffordState = { reached: new Map() };
 
   function handleCanAffordNotifications(game) {
-    const gold = Number(game.myPlayer().gold?.());
+    const me = game.myPlayer();
+    const gold = Number(me.gold?.());
     if (!Number.isFinite(gold)) return;
+    // A silo under construction has already been paid for.
+    const hasSilo = me.units?.(UnitType.MissileSilo)?.some((u) => u.isActive?.() !== false);
+    const siloCost = hasSilo ? 0 : quotedPrice(game, UnitType.MissileSilo);
     for (const [type, sound] of CAN_AFFORD_SOUNDS) {
-      const price = nukePrice(game, type);
-      if (price === null) {
+      const price = quotedPrice(game, type);
+      if (!price || siloCost === null) {
         canAffordState.reached.delete(type);
         continue;
       }
       const was = canAffordState.reached.get(type);
-      const reached = gold >= (was ? price * GOLD_REARM_RATIO : price);
-      // The first balance with a valid quote sets the baseline.
+      const total = price + siloCost;
+      const reached = gold >= (was ? total * GOLD_REARM_RATIO : total);
+      // The first balance with a valid total sets a silent baseline.
       if (was === false && reached) requestSound(sound, 2000);
       canAffordState.reached.set(type, reached);
     }
@@ -1488,8 +1584,8 @@
   const rivalMirvState = { levels: null };
 
   function handleRivalMirvNotifications(game) {
-    const price = nukePrice(game, UnitType.MIRV);
-    if (price === null) {
+    const price = quotedPrice(game, UnitType.MIRV);
+    if (!price) {
       rivalMirvState.levels = null;
       return;
     }
@@ -1505,7 +1601,7 @@
       // New and returning rivals establish a silent baseline.
       const last = rivalMirvState.levels?.get(id);
       let level = ratio >= 1 ? 2 : ratio >= soon ? 1 : 0;
-      if (last > level && ratio >= (last === 2 ? 1 : soon) * GOLD_REARM_RATIO) level = last;
+      if (last > level && ratio >= (last === 2 ? 1 : soon) * RIVAL_MIRV_REARM_RATIO) level = last;
       levels.set(id, level);
       if (level > last) rose = Math.max(rose, level);
     }
@@ -1719,6 +1815,7 @@
       if (game) hookGameUpdates(game);
     }
     syncGameEffectFilter(game);
+    refreshGameAlertBoxes();
     void checkBorderAlerts(game);
     flushSounds();
     let status;
@@ -1751,9 +1848,9 @@
 
     const generateSoundToggles = () => {
       const tooltipBySoundKey = {
-        mirv: "Plays alongside the game's own nuke warning sound effect.",
-        nuke: "Plays alongside the game's own nuke warning sound effect.",
-        hydrogenBomb: "Plays alongside the game's own nuke warning sound effect.",
+        mirv: "Incoming MIRV.",
+        nuke: "Incoming atom bomb.",
+        hydrogenBomb: "Incoming hydrogen bomb.",
         navalInvasion: "A transport ship is heading for your land. Boats sent by tribes are silent.",
         landAttack: "New attacks with at least 20% of your troop count can sound even with the visual frame off. Regular alerts wait 15 seconds after a qualifying attack or betrayal and skip players you recently attacked. Heavy attacks (your troop count or more) sound twice. Each attacker's first heavy attack skips both waits. Another can sound when both waits clear, or sooner if all their attacks on you ended in between. Tribes are silent.",
         allyTargetRequest: "A teammate or ally marked a player to attack.",
@@ -1763,8 +1860,8 @@
         targeted: "A player marked you as a target: a radar ping and its echo.",
         rivalMirvSoon: "A connected human who is not your teammate (allies included) has gold at the share of the current MIRV price set here, 50 to 95%: a faint echo of the MIRV alarm. Once per rival, until their gold falls below 90% of that amount.",
         rivalMirvReady: "A connected human who is not your teammate (allies included) has enough gold for a MIRV at its current price, which rises with every MIRV launched. Gold only: they may have no silo. Rivals who already had the gold when you joined are silent.",
-        canAffordHydrogen: "Your gold reached the price of a hydrogen bomb: a two-note fanfare. Repeats only after your gold falls below 90% of the price.",
-        canAffordMirv: "Your gold reached the current price of a MIRV, which rises with every MIRV launched: a four-note fanfare. Repeats only after your gold falls below 90% of the price.",
+        canAffordHydrogen: "Your gold covers a hydrogen bomb plus a missile silo if you don't own one. Repeats only after your gold falls below 80% of the total.",
+        canAffordMirv: "Your gold covers a MIRV plus a missile silo if you don't own one. Each MIRV launch raises the MIRV price. Repeats only after your gold falls below 80% of the total.",
         doomsdayWarning: "Doomsday Clock games: your side fell below the required share of the map and the countdown to decay started (tick-tock).",
         doomsdayDecay: "Doomsday Clock games: the countdown ran out and your troops are draining (a deep bell).",
         donationReceived: "A player sent you troops or gold; gold plays an octave higher. Nations are silent.",
@@ -1776,6 +1873,8 @@
         enemyMissileSiloIncrease: "Alerts only when a connected human who is not your teammate (allies included) builds past the highest total silo levels among those players. Counts each silo's level, and one per silo under construction; smaller totals, ties and reconnects are silent.",
         chat: "Directed quick chat and emoji from other players. Nations are silent.",
         allianceRequest: "Incoming alliance requests. Requests from Nations are silent.",
+        allianceRequestAccepted: "A player accepts your alliance request.",
+        allianceRequestRejected: "A player rejects your alliance request.",
         allianceExpiringSoon: "The Alliance Request knock with a quieter echo, when an alliance is about to expire.",
         betrayed: "Alerts when another player betrays you. Your own betrayals are silent.",
         neighborBetrayal: "A shorter alert when a player sharing a land border with you betrays someone else.",
@@ -1801,7 +1900,8 @@
             <div class="ofio-audio-sound-row">
               <label class="ofio-audio-toggle-label"${tooltipAttr}>
                 <input type="checkbox" class="ofio-audio-sound-toggle" data-sound="${sound.key}" ${panelState.sounds[sound.key] ? "checked" : ""} />
-                <span>${sound.label}</span>
+                <span>${sound.label}</span>${sound.gameAlert ? `
+                <span class="ofio-audio-game-dup" title="${GAME_DUP_TOOLTIP}" aria-label="${GAME_DUP_TOOLTIP}" hidden>⚠️</span>` : ""}
               </label>${control}
               ${sound.variants ? sound.variants.map(([variant, name]) =>
                 `<button type="button" class="ofio-audio-preview-btn" data-sound="${sound.key}" data-variant="${variant}" title="Preview: ${name}">▶ ${name}</button>`).join("") :
@@ -2029,6 +2129,9 @@
         }
         #ofio-audio-panel .ofio-audio-toggle-label span {
           font-size: 12px;
+        }
+        #ofio-audio-panel .ofio-audio-game-dup {
+          font-size: 11px;
         }
         #ofio-audio-panel .ofio-audio-percent {
           width: 42px;
@@ -2260,11 +2363,22 @@
       toggle.addEventListener("change", (e) => {
         const soundKey = e.target.dataset.sound;
         if (soundKey && panelState.sounds.hasOwnProperty(soundKey)) {
-          panelState.sounds[soundKey] = e.target.checked;
+          if (GAME_ALERT_SOUNDS.has(soundKey)) {
+            const gameAudible = gameAlertsAudible();
+            const next = nextSoundState(soundKey, gameAudible);
+            panelState.sounds[soundKey] = next !== "off";
+            if (next === "on") panelState.withGameAlert.add(soundKey);
+            else panelState.withGameAlert.delete(soundKey);
+            showSoundState(toggle, gameAudible);
+          } else {
+            panelState.sounds[soundKey] = e.target.checked;
+          }
           saveSettings();
         }
       });
     });
+    shownGameAudible = null;
+    refreshGameAlertBoxes();
 
     panel.querySelector("#ofio-rival-mirv-percent")?.addEventListener("change", (event) => {
       panelState.rivalMirvSoonPercent = clampRivalMirvSoonPercent(event.target.value);
