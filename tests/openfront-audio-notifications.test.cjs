@@ -1232,7 +1232,7 @@ test("preview buttons play attack and donation variants, and related cues, diffe
     assert.ok(button, `missing preview for ${key} ${label}`);
     const before = h.tones.length;
     button.click();
-    return h.tones.slice(before).map(({ hz, start }) => [hz, start]);
+    return h.tones.slice(before).map(({ hz, start, stop }) => [hz, start, stop]);
   };
   for (const [a, b] of [
     [["landAttack", "Attack"], ["landAttack", "Heavy"]],

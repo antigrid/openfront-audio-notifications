@@ -816,13 +816,13 @@
       playTone({ type: "sine", startFreq: 110, volume: 0.2, duration: 0.6, delay: 0.3, attack: 0.02, release: 0.3 });
     },
     landAttack(variant) {
-      const sweep = (freq, volume, delay) => playTone({
-        type: "sawtooth", startFreq: freq, endFreq: freq * 2, volume, duration: 0.32, delay, attack: 0.01, release: 0.08,
-      });
-      for (const delay of variant === "heavy" ? [0, 0.38] : [0]) {
-        sweep(120, 0.08, delay);
-        sweep(180, 0.05, delay);
-      }
+      const heavy = variant === "heavy";
+      const duration = heavy ? 0.55 : 0.2;
+      const release = heavy ? 0.4 : 0.14;
+      [[82, 0.08], [123, 0.06], [165, 0.045]].forEach(([freq, volume]) => playTone({
+        type: "sawtooth", startFreq: freq, volume, duration, attack: 0.006, release,
+      }));
+      playTone({ type: "sine", startFreq: 41, volume: heavy ? 0.2 : 0.12, duration, attack: 0.006, release });
     },
     allianceRenewRequest() {
       playAllianceAcceptance(3);
