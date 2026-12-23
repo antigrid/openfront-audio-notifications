@@ -19,7 +19,7 @@ function player(id, smallID, options = {}) {
     data: {
       id, smallID, type: "HUMAN", alive: true, spawned: true, troops: 50, alliances: [], units: [],
       incomingAttacks: [], outgoingAttacks: [], gold: 0,
-      prices: { "Hydrogen Bomb": 5_000_000, MIRV: 25_000_000, "Missile Silo": 1_000_000 },
+      prices: { City: 125_000, "Hydrogen Bomb": 5_000_000, MIRV: 25_000_000, "Missile Silo": 1_000_000 },
       priceQueries: 0, ...options,
     },
     gold() { return BigInt(this.data.gold); },
@@ -52,7 +52,7 @@ function makeGame(players, options = {}) {
   return {
     tick: 1000, spawn: false, replay: false, catchingUp: false, nativeCalls: 0,
     elapsed: 0, maxTimerValue: null, spawnTurns: 300, randomSpawn: false, spectator: false, gameType: "Public",
-    disabledUnits: [],
+    disabledUnits: [], rankedType: undefined,
     elapsedGameSeconds() { return this.elapsed; },
     tileOwners: options.tileOwners ?? [],
     myPlayer: () => players[0],
@@ -86,7 +86,7 @@ function makeGame(players, options = {}) {
         isIntentionalSpectator: () => game.spectator,
         isUnitDisabled: (type) => game.disabledUnits.includes(type),
         doomsdayClockConfig: () => ({ enabled: true, warnSeconds: 30 }),
-        gameConfig: () => ({ maxTimerValue: game.maxTimerValue, gameType: game.gameType }),
+        gameConfig: () => ({ maxTimerValue: game.maxTimerValue, gameType: game.gameType, rankedType: game.rankedType }),
       };
     },
     update(data) {
@@ -105,7 +105,7 @@ const OFF_BY_DEFAULT = [
   "allyTargetRequest", "canAffordHydrogen",
 ];
 
-function harness(t, { recordSounds = true, audioState = "running", savedSettings, defaults = false, gameSettings = {} } = {}) {
+function harness(t, { recordSounds = true, audioState = "running", savedSettings, defaults = false, gameSettings = {}, roster } = {}) {
   if (!defaults) {
     const on = Object.fromEntries(OFF_BY_DEFAULT.map((key) => [key, true]));
     savedSettings = { ...savedSettings, sounds: { ...on, ...savedSettings?.sounds } };
@@ -122,7 +122,7 @@ function harness(t, { recordSounds = true, audioState = "running", savedSettings
   const tones = [];
   const param = () => ({ setValueAtTime() {}, exponentialRampToValueAtTime() {} });
   w.AudioContext = class {
-    constructor() { this.state = audioState; this.currentTime = 0; }
+    constructor() { this.state = audioState; this.currentTime = 0; this.sampleRate = 8000; }
     createOscillator() {
       const tone = {};
       return {
@@ -136,19 +136,26 @@ function harness(t, { recordSounds = true, audioState = "running", savedSettings
       };
     }
     createGain() { return { gain: param(), connect() {} }; }
+    createBuffer(channels, length) { return { getChannelData: () => new Float32Array(length) }; }
+    createBufferSource() { return { connect() {}, start() {}, stop() {} }; }
+    createBiquadFilter() { return { frequency: param(), connect() {} }; }
+    createConvolver() { return { connect() {} }; }
     async resume() { this.state = "running"; }
     async close() { this.state = "closed"; }
   };
   const me = player("me", 1, { borderTiles: [1] });
   const enemy = player("enemy", 2);
   const other = player("other", 3);
-  const players = [me, enemy, other];
+  const players = roster?.(me, enemy, other) ?? [me, enemy, other];
   // The enemy starts between us and the third player.
   const game = makeGame(players, { tileOwners: [0, 1, 2, 3] });
   const originalUpdate = game.update;
   w.document.querySelector("control-panel").game = game;
   if (savedSettings) w.localStorage.setItem("ofio-audio-notifications-settings", JSON.stringify(savedSettings));
   for (const [key, value] of Object.entries(gameSettings)) w.localStorage.setItem(key, value);
+  const menu = {};
+  w.GM_registerMenuCommand = (label, run) => Object.assign(menu, { label, run });
+  w.GM_unregisterMenuCommand = () => {};
   w.eval(recordSounds ? code : source);
   const api = w.__audioTest;
   const heard = [];
@@ -158,7 +165,7 @@ function harness(t, { recordSounds = true, audioState = "running", savedSettings
     dom.window.close();
   });
   const h = {
-    w, api, game, me, enemy, other, players, tones, heard, warnings, originalUpdate,
+    w, api, menu, game, me, enemy, other, players, tones, heard, warnings, originalUpdate,
     advance: (ms) => { now += ms; },
     update: (updates = {}) => game.update({ updates }),
     poll: () => intervals.forEach((callback) => callback()),
@@ -679,6 +686,108 @@ test("silo lead counts levels and allies, ignores teammates and requires a new l
   assert.equal(h.heard.length, 3, "an upgrade past the leader sounds");
 });
 
+const oneVsOne = (me, enemy) => [me, enemy, player("tribe", 3, { type: "BOT" })];
+function twoVsTwo(me, enemy, other) {
+  me.data.team = "red";
+  enemy.data.team = other.data.team = "blue";
+  return [me, enemy, other, player("teammate", 4, { team: "red" })];
+}
+
+test("1v1 plays two chimes 500 ms apart for two silos in one update", (t) => {
+  const h = harness(t, { roster: oneVsOne });
+  h.enemy.data.units = [silo(1, true), silo(1, true)];
+  h.advance(100); h.update();
+  assert.deepEqual(h.heard, ["enemyMissileSiloIncrease"]);
+  h.advance(499); h.poll();
+  assert.equal(h.heard.length, 1);
+  h.advance(1); h.poll();
+  assert.deepEqual(h.heard, ["enemyMissileSiloIncrease", "enemyMissileSiloIncrease"]);
+  h.enemy.data.units = [silo(), silo()];
+  h.advance(1000); h.update();
+  assert.equal(h.heard.length, 2, "completion adds no chimes");
+});
+
+test("1v1 queues silo chimes during cooldown", (t) => {
+  const h = harness(t, { roster: oneVsOne });
+  for (const level of [1, 2, 3]) {
+    h.enemy.data.units = [silo(level)];
+    h.advance(100); h.update();
+  }
+  assert.equal(h.heard.length, 1);
+  h.advance(300); h.update();
+  assert.equal(h.heard.length, 2);
+  h.advance(500); h.update();
+  h.advance(500); h.update();
+  assert.equal(h.heard.length, 3);
+});
+
+test("2v2 tracks the highest individual silo total", (t) => {
+  const h = harness(t, { roster: twoVsTwo });
+  h.players[3].data.units = [silo(8)];
+  h.enemy.data.units = [silo()];
+  h.other.data.units = [silo()];
+  h.advance(100); h.update();
+  h.advance(500); h.update();
+  assert.deepEqual(h.heard, ["enemyMissileSiloIncrease"], "simultaneous first silos");
+  h.enemy.data.units = [silo(3)];
+  h.advance(100); h.update();
+  h.other.data.units = [silo(3)];
+  h.advance(500); h.update();
+  h.advance(500); h.update();
+  assert.equal(h.heard.length, 3, "two chimes for the increase, none for the tie");
+});
+
+test("3v3 keeps its silo timing with two survivors", (t) => {
+  const h = harness(t, { roster: (...players) => [
+    ...twoVsTwo(...players), player("red3", 5, { team: "red" }), player("blue3", 6, { team: "blue" }),
+  ] });
+  for (const p of h.players.slice(2)) p.data.alive = false;
+  h.enemy.data.units = [silo(2)];
+  h.advance(100); h.update();
+  assert.equal(h.heard.length, 0);
+  h.advance(900); h.update();
+  assert.equal(h.heard.length, 1);
+  h.enemy.data.units = [silo(3)];
+  h.advance(1000); h.update();
+  assert.equal(h.heard.length, 1, "two-second cooldown");
+  h.advance(1000); h.poll();
+  assert.equal(h.heard.length, 2);
+});
+
+test("1v1 catch-up clears queued chimes and resets the silo baseline", (t) => {
+  const h = harness(t, { roster: oneVsOne });
+  h.enemy.data.units = [silo(2)];
+  h.advance(100); h.update();
+  h.game.catchingUp = true;
+  h.enemy.data.units = [silo(5)];
+  h.advance(100); h.update();
+  h.game.catchingUp = false;
+  h.advance(100); h.update();
+  h.advance(500); h.poll();
+  assert.equal(h.heard.length, 1);
+  h.enemy.data.units = [silo(6)];
+  h.advance(100); h.update();
+  assert.equal(h.heard.length, 2);
+});
+
+test("a four-player free-for-all clears queued 1v1 chimes and restores default timing", (t) => {
+  const h = harness(t, { roster: oneVsOne });
+  h.enemy.data.units = [silo(2)];
+  h.advance(100); h.update();
+  assert.equal(h.heard.length, 1);
+  const players = [1, 2, 3, 4].map((id) => player(String(id), id));
+  const next = makeGame(players);
+  h.w.document.querySelector("control-panel").game = next;
+  h.poll();
+  next.update({ updates: {} });
+  players[1].data.units = [silo(2)];
+  h.advance(500); next.update({ updates: {} });
+  assert.equal(h.heard.length, 1);
+  h.advance(500); next.update({ updates: {} });
+  h.advance(500); h.poll();
+  assert.equal(h.heard.length, 2);
+});
+
 // The defender has 50 troops.
 function landAttackHarness(t) {
   const h = harness(t);
@@ -960,6 +1069,163 @@ test("gold alerts require an enabled, quoted silo when you lack one", async (t) 
   assert.deepEqual(h.heard, ["canAffordHydrogen", "canAffordMirv"]);
 });
 
+const city = (level = 1, underConstruction = false) => ({
+  type: () => "City", level: () => level, isUnderConstruction: () => underConstruction, isActive: () => true,
+});
+
+// EngineConfig charges the same for a city upgrade and a new city.
+function buildCities(h, levels) {
+  h.me.data.units = [...h.me.data.units.filter((u) => u.type() !== "City"), ...(levels ? [city(levels)] : [])];
+  h.me.data.prices.City = Math.min(1_000_000, 125_000 * 2 ** levels);
+}
+
+async function rankedHarness(t, options) {
+  const h = harness(t, options);
+  h.game.rankedType = "1v1";
+  // The second update sees the asynchronous price quote.
+  const step = async () => { h.advance(1000); h.update(); await flushAsync(); h.update(); };
+  const gold = async (amount) => { h.me.data.gold = amount; await step(); };
+  await step();
+  return { h, step, gold, heard: () => h.heard.splice(0) };
+}
+
+test("early build alerts cover the first three city levels and the first silo", async (t) => {
+  const { h, gold, heard } = await rankedHarness(t);
+  for (const [levels, price] of [[0, 125_000], [1, 250_000], [2, 500_000]]) {
+    buildCities(h, levels);
+    await gold(price - 1);
+    assert.deepEqual(heard(), [], `one gold short of city level ${levels + 1}`);
+    await gold(price);
+    assert.deepEqual(heard(), ["canAffordFirstBuilds"], `city level ${levels + 1}`);
+    await gold(price + 1000);
+    assert.deepEqual(heard(), [], "no repeat while affordable");
+  }
+  buildCities(h, 3);
+  await gold(999_999);
+  assert.deepEqual(heard(), []);
+  await gold(1_000_000);
+  assert.deepEqual(heard(), ["canAffordFirstBuilds"], "first silo");
+  h.me.data.units.push(silo(1, true));
+  await gold(0);
+  await gold(3_000_000);
+  assert.deepEqual(heard(), [], "no alert for a fourth city level or second silo");
+  h.me.data.units.pop();
+  await gold(0);
+  await gold(3_000_000);
+  assert.deepEqual(heard(), [], "replacement silo");
+  assert.deepEqual(h.warnings, []);
+});
+
+test("a city purchase immediately refreshes the price and checks leftover gold", async (t) => {
+  const { h, heard } = await rankedHarness(t);
+  h.me.data.gold = 200_000;
+  h.advance(100);
+  h.update();
+  assert.deepEqual(heard(), ["canAffordFirstBuilds"]);
+  h.advance(1500);
+  buildCities(h, 1);
+  const queries = h.me.data.priceQueries;
+  h.update();
+  h.update();
+  assert.equal(h.me.data.priceQueries, queries + 1, "one request before the five-second refresh");
+  await flushAsync();
+  h.update();
+  assert.deepEqual(heard(), [], "200K falls short of the new 250K price");
+  h.me.data.gold = 600_000;
+  h.update();
+  assert.deepEqual(heard(), ["canAffordFirstBuilds"]);
+  h.advance(1500);
+  buildCities(h, 2);
+  h.update();
+  await flushAsync();
+  h.update();
+  assert.deepEqual(heard(), ["canAffordFirstBuilds"], "leftover gold covers the third level");
+});
+
+test("early build alerts rearm below 80% of the price and skip replacement cities", async (t) => {
+  const { h, gold, heard } = await rankedHarness(t);
+  await gold(125_000);
+  assert.equal(heard().length, 1);
+  await gold(100_000);
+  await gold(125_000);
+  assert.deepEqual(heard(), [], "exactly 80% does not reset the alert");
+  await gold(99_999);
+  await gold(125_000);
+  assert.equal(heard().length, 1);
+  buildCities(h, 2);
+  await gold(0);
+  buildCities(h, 1);
+  await gold(0);
+  await gold(300_000);
+  assert.deepEqual(heard(), [], "replacing the lost second level");
+});
+
+test("early build alerts ignore starting balances, infinite gold and disabled units", async (t) => {
+  const rich = harness(t);
+  rich.game.rankedType = "2v2";
+  rich.me.data.gold = 2_000_000;
+  for (let i = 0; i < 3; i++) { rich.advance(1000); rich.update(); await flushAsync(); }
+  assert.deepEqual(rich.heard, []);
+
+  const unlimited = harness(t);
+  await flushAsync();
+  unlimited.game.rankedType = "1v1";
+  for (const type of Object.keys(unlimited.me.data.prices)) unlimited.me.data.prices[type] = 0;
+  for (const amount of [0, 125_000, 2_000_000]) {
+    unlimited.me.data.gold = amount;
+    unlimited.advance(5000);
+    unlimited.update();
+    await flushAsync();
+    unlimited.update();
+  }
+  assert.deepEqual(unlimited.heard, []);
+
+  const { h, gold, heard } = await rankedHarness(t);
+  h.game.disabledUnits = ["City", "Missile Silo"];
+  await gold(2_000_000);
+  assert.deepEqual(heard(), []);
+});
+
+test("early build alerts default to ranked 1v1 and 2v2 and remember changes", async (t) => {
+  const crossed = async (rankedType, options) => {
+    const { h, gold, heard } = await rankedHarness(t, options);
+    h.game.rankedType = rankedType;
+    await gold(0);
+    await gold(125_000);
+    return { h, sounds: heard(), gold, heard };
+  };
+  for (const queue of ["1v1", "2v2"]) {
+    assert.deepEqual((await crossed(queue, { defaults: true })).sounds, ["canAffordFirstBuilds"], queue);
+  }
+  for (const queue of [undefined, "ffa", "clanwars"]) {
+    assert.deepEqual((await crossed(queue)).sounds, [], String(queue));
+  }
+
+  const { h, gold, heard } = await crossed(undefined);
+  const box = h.w.document.querySelector("#ofio-first-builds-ranked-only");
+  assert.equal(box.checked, true);
+  box.click();
+  await gold(130_000);
+  assert.deepEqual(heard(), [], "opting out sets a new baseline");
+  await gold(0);
+  await gold(125_000);
+  assert.deepEqual(heard(), ["canAffordFirstBuilds"]);
+  const saved = JSON.parse(h.w.localStorage.getItem("ofio-audio-notifications-settings"));
+  assert.equal(saved.firstBuildsRankedOnly, false);
+  const again = await crossed(undefined, { savedSettings: { firstBuildsRankedOnly: false } });
+  assert.equal(again.h.w.document.querySelector("#ofio-first-builds-ranked-only").checked, false);
+  assert.deepEqual(again.sounds, ["canAffordFirstBuilds"]);
+});
+
+test("the early build preview plays a higher second note 50 ms later", (t) => {
+  const h = harness(t, { recordSounds: false });
+  h.w.document.querySelector('button[data-sound="canAffordFirstBuilds"]').click();
+  const base = (start) => Math.min(...h.tones.filter((tone) => tone.start === start).map((tone) => tone.hz));
+  assert.deepEqual([...new Set(h.tones.map((tone) => tone.start))], [0, 0.05]);
+  assert.ok(Math.abs(base(0) - 3080) < 10 && Math.abs(base(0.05) - 3720) < 10);
+  assert.ok(h.tones.every((tone) => tone.type === "sine" && tone.stop < 0.45));
+});
+
 test("can afford follows the MIRV price as it rises, and is silent for a disabled unit", async (t) => {
   const h = harness(t);
   h.me.data.units = [silo()];
@@ -1071,6 +1337,49 @@ test("defaults: quieter alerts start off and the rival MIRV warning starts at 90
   assert.equal(doc.querySelector("#ofio-rival-mirv-percent").value, "90");
 });
 
+test("resizing the window while the panel is hidden or cramped keeps its place", (t) => {
+  const open = (gameSettings) => {
+    const h = harness(t, { gameSettings });
+    const panel = h.w.document.getElementById("ofio-audio-panel");
+    // jsdom has no layout. A hidden element measures as zero, as in a browser.
+    panel.getBoundingClientRect = () => {
+      const shown = panel.style.display !== "none";
+      const width = shown ? 200 : 0;
+      const left = !shown ? 0 : panel.style.left ? parseFloat(panel.style.left) : h.w.innerWidth - width - 4;
+      return { left, top: shown ? parseFloat(panel.style.top || "64") : 0, width, height: shown ? 100 : 0 };
+    };
+    const resize = (width, height) => {
+      Object.assign(h.w, { innerWidth: width, innerHeight: height });
+      h.w.dispatchEvent(new h.w.Event("resize"));
+    };
+    return { h, panel, resize, place: () => [panel.style.left, panel.style.top, panel.style.right] };
+  };
+
+  const dragged = open({ "ofio-audio-notifications-position": JSON.stringify({ x: 600, y: 300 }) });
+  dragged.resize(1024, 768);
+  assert.deepEqual(dragged.place(), ["600px", "300px", "auto"]);
+  assert.equal(dragged.h.menu.label, "Hide Audio Panel");
+  dragged.h.menu.run();
+  dragged.resize(1000, 700);
+  dragged.h.menu.run();
+  assert.deepEqual(dragged.place(), ["600px", "300px", "auto"]);
+  dragged.h.menu.run();
+  dragged.resize(500, 700);
+  dragged.h.menu.run();
+  assert.deepEqual(dragged.place(), ["300px", "300px", "auto"], "showing it again fits it to the new window");
+  dragged.resize(0, 0);
+  assert.deepEqual(dragged.place(), ["0px", "0px", "auto"]);
+  dragged.resize(1024, 768);
+  assert.deepEqual(dragged.place(), ["600px", "300px", "auto"], "it returns once there is room");
+
+  const untouched = open();
+  untouched.h.menu.run();
+  untouched.resize(1000, 700);
+  untouched.h.menu.run();
+  untouched.resize(900, 700);
+  assert.deepEqual(untouched.place(), ["", "", ""], "a panel never dragged stays at the top right");
+});
+
 test("donations to us sound with their kind; Nations' donations are silent", (t) => {
   const h = harness(t);
   const kinds = [];
@@ -1097,6 +1406,7 @@ test("embargo alerts track eligible starts against us and sound once when lifted
   h.advance(2000);
   h.update({ 20: [event("stop", 2), event("stop", 3), event("stop", 1, 2)] });
   assert.deepEqual(h.heard, []);
+  h.game.tick += 610; // Past the 600-tick embargo window.
   h.update({ 20: [event("start", 2)] });
   assert.deepEqual(h.heard, ["embargo"]);
   h.advance(2000);
@@ -1105,6 +1415,21 @@ test("embargo alerts track eligible starts against us and sound once when lifted
   h.advance(2000);
   h.update({ 20: [event("stop", 2)] });
   assert.deepEqual(h.heard, ["embargo", "embargoLifted"]);
+});
+
+test("embargoes from a recent attack target stay silent for 600 ticks", (t) => {
+  const h = harness(t);
+  const start = { event: "start", playerID: 2, embargoedID: 1 };
+  const wait = (seconds) => { h.game.tick += seconds * 10; h.advance(seconds * 1000); };
+  h.me.data.outgoingAttacks = [{ id: "x", attackerID: 1, targetID: 2, troops: 5, retreating: false }];
+  h.update();
+  h.me.data.outgoingAttacks = [];
+  wait(30);
+  h.update({ 20: [start] });
+  assert.deepEqual(h.heard, []);
+  wait(31);
+  h.update({ 20: [start] });
+  assert.deepEqual(h.heard, ["embargo"]);
 });
 
 test("weak neighbor warns across new borders at 15% or less and resets above 20%", async (t) => {
@@ -1179,7 +1504,7 @@ function inSpawnPhase(h) {
   h.me.data.alive = false;
 }
 
-test("spawn reminder sounds once in the last three seconds to choose a spawn", (t) => {
+test("spawn reminder sounds once with three seconds left", (t) => {
   const h = harness(t);
   inSpawnPhase(h);
   const at = (tick) => { h.game.tick = tick; h.advance(100); h.update(); };
@@ -1193,9 +1518,17 @@ test("spawn reminder sounds once in the last three seconds to choose a spawn", (
   assert.equal(h.w.document.getElementById("ofio-audio-status").textContent, "Spawn phase · alerts start when it ends");
 });
 
-test("spawn reminder is silent once spawned, and in random-spawn, singleplayer, spectator and replay games", (t) => {
+test("the spawn reminder still sounds after choosing a spot", (t) => {
+  const h = harness(t);
+  inSpawnPhase(h);
+  h.me.data.spawned = true;
+  h.game.tick = 280;
+  h.update();
+  assert.deepEqual(h.heard, ["spawnReminder"]);
+});
+
+test("spawn reminder is silent in random-spawn, singleplayer, spectator and replay games", (t) => {
   for (const setup of [
-    (h) => { h.me.data.spawned = true; },
     (h) => { h.game.randomSpawn = true; },
     (h) => { h.game.gameType = "Singleplayer"; },
     (h) => { h.game.spectator = true; },
@@ -1211,14 +1544,14 @@ test("spawn reminder is silent once spawned, and in random-spawn, singleplayer, 
   }
 });
 
-test("a spawn reminder held by locked audio is dropped once we spawn", async (t) => {
+test("unlocking audio after the spawn phase skips the queued reminder", async (t) => {
   const h = harness(t, { audioState: "suspended" });
   inSpawnPhase(h);
   h.game.tick = 280;
   h.update();
   h.poll();
   assert.match(h.w.document.getElementById("ofio-audio-status").textContent, /^Spawn phase · click/);
-  h.me.data.spawned = true;
+  h.game.spawn = false;
   h.w.document.dispatchEvent(new h.w.Event("pointerdown"));
   await flushAsync();
   assert.deepEqual(h.heard, []);
@@ -1249,7 +1582,7 @@ test("incoming threats stay silent in replays, spectator mode, spawn phase and c
   let id = 0;
   for (const setup of [
     () => { h.game.replay = true; },
-    () => { h.game.spawn = true; },
+    () => { h.game.spawn = true; h.game.spawnTurns = h.game.tick + 100; },
     () => { h.me.data.alive = false; },
     () => { h.game.catchingUp = true; h.enemy.data.units = [silo(4)]; },
   ]) {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenFront.io - Audio Notifications
 // @namespace    https://github.com/antigrid/openfront-audio-notifications
-// @version      0.1.2
+// @version      0.1.3
 // @description  Adds configurable audio alerts for OpenFront.io events (threats, messages, alliance/game status changes, and other in-game notifications).
 // @author       antigrid (Discord: webdev.js)
 // @match        https://*.openfront.io/*
@@ -82,6 +82,7 @@
     {
       name: "Gold",
       sounds: [
+        { key: "canAffordFirstBuilds", label: "Can Afford First Cities & Silo" },
         { key: "canAffordHydrogen", label: "Can Afford Hydrogen Bomb" },
         { key: "canAffordMirv", label: "Can Afford MIRV" },
       ],
@@ -183,6 +184,7 @@
     // Opt-ins to play alongside built-in alerts.
     withGameAlert: new Set(),
     rivalMirvSoonPercent: RIVAL_MIRV_SOON_PERCENT.default,
+    firstBuildsRankedOnly: true,
     sounds: {
       mirv: true,
       nuke: true,
@@ -197,6 +199,7 @@
       allyTargetRequest: false,
       troopCapacityWarning: false,
       troopCapacityCritical: true,
+      canAffordFirstBuilds: true,
       canAffordHydrogen: false,
       canAffordMirv: true,
       allianceRequest: true,
@@ -236,6 +239,7 @@
         panelState.settingsOpen = parsed.settingsOpen ?? false;
         panelState.filterGameEffects = parsed.filterGameEffects === true;
         panelState.humanConquestKaChing = parsed.humanConquestKaChing === true;
+        panelState.firstBuildsRankedOnly = parsed.firstBuildsRankedOnly !== false;
         if (Array.isArray(parsed.withGameAlert)) {
           panelState.withGameAlert = new Set(parsed.withGameAlert.filter((key) => GAME_ALERT_SOUNDS.has(key)));
         }
@@ -277,6 +281,7 @@
           humanConquestKaChing: panelState.humanConquestKaChing,
           withGameAlert: [...panelState.withGameAlert],
           rivalMirvSoonPercent: panelState.rivalMirvSoonPercent,
+          firstBuildsRankedOnly: panelState.firstBuildsRankedOnly,
         }),
       );
     } catch (_) {}
@@ -343,6 +348,7 @@
     const panel = document.getElementById("ofio-audio-panel");
     if (panel) {
       panel.style.display = panelState.panelVisible ? "" : "none";
+      restorePanelPosition(panel);
     }
   }
 
@@ -381,6 +387,7 @@
     TransportShip: "Transport",
     TradeShip: "Trade Ship",
     Warship: "Warship",
+    City: "City",
     MissileSilo: "Missile Silo",
     HydrogenBomb: "Hydrogen Bomb",
     MIRV: "MIRV",
@@ -512,6 +519,69 @@
     if (freq * 5.4 < 15000) {
       playTone({ type: "sine", startFreq: freq * 5.4, volume: volume * 0.2, duration: 0.035, delay, attack: 0.001, release: 0.03 });
     }
+  }
+
+  // [frequency ratio, relative gain, fraction of ring time]
+  const COIN_OVERTONES = [[1, 1, 1], [1.73, 0.5, 0.8], [2.33, 0.6, 0.65], [3.91, 0.35, 0.42], [4.11, 0.3, 0.38], [6.3, 0.15, 0.22]];
+  const COIN_ECHO_LEVEL = 0.12;
+  let coinEffects = null;
+
+  function getCoinEffects(ctx) {
+    if (coinEffects?.ctx === ctx) return coinEffects;
+    const noiseBuffer = (seconds, levelAt) => {
+      const buffer = ctx.createBuffer(1, Math.round(ctx.sampleRate * seconds), ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * levelAt(i / data.length);
+      return buffer;
+    };
+    const echo = ctx.createGain();
+    const room = ctx.createConvolver();
+    echo.gain.value = COIN_ECHO_LEVEL;
+    room.buffer = noiseBuffer(0.35, (position) => (1 - position) ** 4);
+    echo.connect(room);
+    room.connect(ctx.destination);
+    coinEffects = { ctx, echo, click: noiseBuffer(0.05, () => 1) };
+    return coinEffects;
+  }
+
+  function playStruckCoin(freq, delay = 0, volume = 0.09, ring = 0.35) {
+    volume = volume * (panelState.volume / 100);
+    if (volume <= 0) return;
+    try {
+      const ctx = getAudioContext();
+      const { echo, click } = getCoinEffects(ctx);
+      const start = ctx.currentTime + delay;
+      const strike = (source, output, level, duration) => {
+        const gain = ctx.createGain();
+        // Guard against a full-volume click before the gain envelope takes effect.
+        gain.gain.value = 0;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, level), start + 0.001);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+        output.connect(gain);
+        gain.connect(ctx.destination);
+        gain.connect(echo);
+        source.start(start);
+        source.stop(start + duration + 0.01);
+      };
+      for (const [ratio, level, share] of COIN_OVERTONES) {
+        if (freq * ratio > 16000) continue;
+        // Slight detuning gives the coin its shimmer.
+        for (const detune of [0.999, 1.001]) {
+          const osc = ctx.createOscillator();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq * ratio * detune, start);
+          strike(osc, osc, volume * level * 0.5, ring * share);
+        }
+      }
+      const contact = ctx.createBufferSource();
+      const highpass = ctx.createBiquadFilter();
+      contact.buffer = click;
+      highpass.type = "highpass";
+      highpass.frequency.value = 5500;
+      contact.connect(highpass);
+      strike(contact, highpass, volume * 0.8, 0.008);
+    } catch (_) {}
   }
 
   function playGoldBar(freq, delay = 0, volume = 0.11) {
@@ -793,6 +863,10 @@
       playTone({ type: "sine", startFreq: 220, volume: 0.14, duration: 0.9, attack: 0.005, release: 0.7 });
       playTone({ type: "sine", startFreq: 262, volume: 0.07, duration: 0.7, attack: 0.005, release: 0.55 });
     },
+    canAffordFirstBuilds() {
+      playStruckCoin(3080, 0, 0.0875, 0.28);
+      playStruckCoin(3720, 0.05, 0.094, 0.36);
+    },
     canAffordHydrogen() {
       playCoin(1760);
       playCoin(2349, 0.09);
@@ -882,10 +956,14 @@
   // After catch-up, each population scan rebuilds its baseline silently.
   let resyncing = false;
 
-  function requestSound(key, cooldown = 500, maxAge = PENDING_SOUND_MAX_AGE_MS, variant) {
-    if (!resyncing && isSoundEnabled(key) && !pendingSounds.has(key)) {
-      pendingSounds.set(key, { queuedAt: Date.now(), cooldown, maxAge, variant });
+  function requestSound(key, cooldown = 500, { maxAge = PENDING_SOUND_MAX_AGE_MS, variant, count } = {}) {
+    if (resyncing || !isSoundEnabled(key)) return;
+    const pending = pendingSounds.get(key);
+    if (pending) {
+      if (count !== undefined) pending.remaining += count;
+      return;
     }
+    pendingSounds.set(key, { queuedAt: Date.now(), cooldown, maxAge, variant, remaining: count ?? 1 });
   }
 
   const GAME_AUDIO_CHANNELS = ["master", "music", "effects", "alerts", "ambience", "interface"];
@@ -967,7 +1045,7 @@
         if (getAudioContext().state !== "running") continue;
         SOUNDS[key](pending.variant);
         lastSoundTimes.set(key, now);
-        pendingSounds.delete(key);
+        if (--pending.remaining <= 0) pendingSounds.delete(key);
       } catch (error) {
         console.warn("[OpenFront Audio] Could not play", key, error);
       }
@@ -1026,7 +1104,11 @@
   const ALERT_FRAME_MIN_SHARE = 1 / 5;
   const ALERT_FRAME_WINDOW_TICKS = 150;
   const HEAVY_ATTACK_SHARE = 1;
-  const landAttackState = { seen: new Set(), frameTick: null, ourAttackTicks: new Map(), heavyAttackers: new Set() };
+  // Manual embargoes and automatic ones from AttackExecution send identical events.
+  const EXPECTED_EMBARGO_TICKS = 600;
+  const landAttackState = {
+    seen: new Set(), frameTick: null, ourAttackTicks: new Map(), lastAttackTicks: new Map(), heavyAttackers: new Set(),
+  };
 
   function attackedRecently(game, id) {
     const startedAt = landAttackState.ourAttackTicks.get(id);
@@ -1039,12 +1121,17 @@
     const tick = game.ticks();
     // An ongoing attack renews the retaliation window.
     for (const attack of me.outgoingAttacks?.() ?? []) {
-      if (attack.targetID === 0 || attack.retreating) continue;
+      if (attack.targetID === 0) continue;
+      state.lastAttackTicks.set(attack.targetID, tick);
+      if (attack.retreating) continue;
       const startedAt = state.ourAttackTicks.get(attack.targetID);
       if (startedAt === undefined || tick - startedAt >= ALERT_FRAME_WINDOW_TICKS) state.ourAttackTicks.set(attack.targetID, tick);
     }
     for (const [id, startedAt] of state.ourAttackTicks) {
       if (tick - startedAt > ALERT_FRAME_WINDOW_TICKS) state.ourAttackTicks.delete(id);
+    }
+    for (const [id, lastAt] of state.lastAttackTicks) {
+      if (tick - lastAt > EXPECTED_EMBARGO_TICKS) state.lastAttackTicks.delete(id);
     }
     if ((updates?.[GameUpdateType.BrokeAlliance] ?? []).some((event) => event.betrayedID === me.smallID())) {
       state.frameTick = tick;
@@ -1076,7 +1163,7 @@
     if (pending) {
       if (variant === "heavy") pending.variant = "heavy";
     } else {
-      requestSound("landAttack", 1000, PENDING_SOUND_MAX_AGE_MS, variant);
+      requestSound("landAttack", 1000, { variant });
     }
   }
 
@@ -1115,7 +1202,7 @@
     for (const event of updates?.[GameUpdateType.DonateEvent] ?? []) {
       // DonateEvent uses string player IDs.
       if (event.recipientId !== me.id() || event.senderId === me.id() || isNation(game, event.senderId)) continue;
-      requestSound("donationReceived", 300, PENDING_SOUND_MAX_AGE_MS, event.donationType === "gold" ? "gold" : "troops");
+      requestSound("donationReceived", 300, { variant: event.donationType === "gold" ? "gold" : "troops" });
     }
   }
 
@@ -1133,8 +1220,9 @@
       }
       if (event.event !== "start") continue;
       if (isNation(game, event.playerID)) continue;
-      // AttackExecution imposes a temporary embargo on the defender's behalf.
-      if ((me.outgoingAttacks?.() ?? []).some((attack) => attack.targetID === event.playerID)) continue;
+      // handleLandAttackNotifications must run first to catch attacks in this update.
+      const lastAttackAt = landAttackState.lastAttackTicks.get(event.playerID);
+      if (lastAttackAt !== undefined && game.ticks() - lastAttackAt <= EXPECTED_EMBARGO_TICKS) continue;
       embargoState.announced.add(event.playerID);
       requestSound("embargo", 1000);
     }
@@ -1151,7 +1239,8 @@
     // Singleplayer has no spawn deadline.
     if (config?.isRandomSpawn?.() || config?.isIntentionalSpectator?.() ||
       gameConfig?.gameType === "Singleplayer" || gameConfig?.tutorial === true) return false;
-    return game.myPlayer?.()?.hasSpawned?.() === false;
+    // Warn of match start even after the player picks a spawn.
+    return game.myPlayer?.() != null;
   }
 
   function handleSpawnReminder(game) {
@@ -1161,7 +1250,7 @@
     // OpenFront runs ten ticks per game second.
     if (!Number.isFinite(end) || !Number.isFinite(ticks) || end - ticks > SPAWN_REMINDER_SECONDS * 10) return;
     spawnReminderState.done = true;
-    requestSound("spawnReminder", 0, 3000);
+    requestSound("spawnReminder", 0, { maxAge: 3000 });
   }
 
   function handleChatNotifications(game, updates) {
@@ -1424,7 +1513,7 @@
     if (remaining < 1 || remaining > MATCH_COUNTDOWN_SECONDS) return;
     if (remaining === matchCountdownState.lastSecond) return;
     matchCountdownState.lastSecond = remaining;
-    requestSound("matchCountdown", 300, 500, remaining);
+    requestSound("matchCountdown", 300, { maxAge: 500, variant: remaining });
   }
 
   // An ally outside our team can break the alliance.
@@ -1433,29 +1522,51 @@
       player.smallID() !== me.smallID() && !me.isOnSameTeam?.(player);
   }
 
-  const enemyMissileSiloState = { lastMaxLevels: null, lastCounts: new Map() };
+  // PlayerView.totalUnitLevels() skips construction, unlike PlayerImpl.unitsOwned().
+  function ownedLevels(player, type) {
+    return (player.units?.(type) ?? [])
+      .filter((u) => u.isActive?.() !== false)
+      .reduce((total, u) => total + (u.isUnderConstruction?.() ? 1 : (u.level?.() ?? 1)), 0);
+  }
+
+  const enemyMissileSiloState = { lastMaxLevels: null, lastCounts: new Map(), duelRivals: null };
+
+  // GameView retains eliminated players and updates cached PlayerViews in place.
+  function startingDuelRivals(me, players) {
+    const humans = players.filter((p) => p.type?.() === PlayerType.Human);
+    const rivals = humans.filter((p) => p.smallID() !== me.smallID() && !me.isOnSameTeam?.(p));
+    if (humans.length === 2 && rivals.length === 1) return rivals;
+    if (humans.length === 4 && rivals.length === 2 && rivals[0].isOnSameTeam?.(rivals[1])) return rivals;
+    return null;
+  }
 
   function handleEnemyMissileSiloNotifications(game) {
     const me = game.myPlayer();
+    const state = enemyMissileSiloState;
+    const players = state.duelRivals ?? game.players?.() ?? [];
+    if (state.lastMaxLevels === null) state.duelRivals = startingDuelRivals(me, players);
     const counts = new Map();
     let maxLevels = 0;
     // A returning rival can set the lead without building a silo.
-    let priorLead = enemyMissileSiloState.lastMaxLevels ?? 0;
-    for (const player of game.players?.() ?? []) {
+    let priorLead = state.lastMaxLevels ?? 0;
+    for (const player of players) {
       if (!isHumanRival(me, player)) continue;
-      const count = (player.units?.(UnitType.MissileSilo) ?? [])
-        .filter((u) => u.isActive?.() !== false)
-        .reduce((total, u) => total + (u.isUnderConstruction?.() ? 1 : (u.level?.() ?? 1)), 0);
+      const count = ownedLevels(player, UnitType.MissileSilo);
       const id = player.smallID();
       counts.set(id, count);
       maxLevels = Math.max(maxLevels, count);
-      priorLead = Math.max(priorLead, Math.min(count, enemyMissileSiloState.lastCounts.get(id) ?? count));
+      priorLead = Math.max(priorLead, Math.min(count, state.lastCounts.get(id) ?? count));
     }
-    if (enemyMissileSiloState.lastMaxLevels !== null && maxLevels > priorLead) {
-      requestSound("enemyMissileSiloIncrease", 2000);
+    if (state.lastMaxLevels !== null && maxLevels > priorLead) {
+      if (state.duelRivals) {
+        // Leave a gap between 380 ms chimes.
+        requestSound("enemyMissileSiloIncrease", 500, { count: maxLevels - priorLead });
+      } else {
+        requestSound("enemyMissileSiloIncrease", 2000);
+      }
     }
-    enemyMissileSiloState.lastMaxLevels = maxLevels;
-    enemyMissileSiloState.lastCounts = counts;
+    state.lastMaxLevels = maxLevels;
+    state.lastCounts = counts;
   }
 
   // Recheck unannounced weak players because land borders can move.
@@ -1515,22 +1626,27 @@
     doomsdayState.lastLevel = level;
   }
 
-  // Each MIRV launch raises the standard price. Our quote can be zero with infinite gold.
-  const NUKE_PRICE_REFRESH_MS = 5000;
-  const NUKE_PRICE_SOUNDS = ["canAffordHydrogen", "canAffordMirv", "rivalMirvSoon", "rivalMirvReady"];
-  const nukePriceState = { prices: new Map(), request: null, nextAt: 0 };
+  // Each MIRV launch raises the standard price. Infinite gold sets prices to zero and silences gold alerts.
+  const PRICE_REFRESH_MS = 5000;
+  const PRICE_SOUNDS = ["canAffordFirstBuilds", "canAffordHydrogen", "canAffordMirv", "rivalMirvSoon", "rivalMirvReady"];
+  const priceState = {
+    prices: new Map(), request: null, nextAt: 0,
+    askedAtCities: null,
+  };
 
-  async function refreshNukePrices(game) {
-    const state = nukePriceState;
+  async function refreshPrices(game) {
+    const state = priceState;
     const me = game.myPlayer();
     const now = Date.now();
-    if (state.request || now < state.nextAt || typeof me.buildables !== "function" ||
-      !NUKE_PRICE_SOUNDS.some(isSoundEnabled)) return;
+    if (state.request || typeof me.buildables !== "function" || !PRICE_SOUNDS.some(isSoundEnabled)) return;
+    const cities = ownedLevels(me, UnitType.City);
+    if (now < state.nextAt && (cities === state.askedAtCities || !wantsFirstBuilds(game))) return;
     const request = {};
     state.request = request;
-    state.nextAt = now + NUKE_PRICE_REFRESH_MS;
+    state.nextAt = now + PRICE_REFRESH_MS;
+    state.askedAtCities = cities;
     try {
-      const units = await me.buildables(undefined, [UnitType.HydrogenBomb, UnitType.MIRV, UnitType.MissileSilo]);
+      const units = await me.buildables(undefined, [UnitType.City, UnitType.HydrogenBomb, UnitType.MIRV, UnitType.MissileSilo]);
       if (state.request !== request || game !== activeGame) return;
       state.prices.clear();
       for (const unit of units ?? []) {
@@ -1538,9 +1654,9 @@
         if (Number.isFinite(price)) state.prices.set(unit.type, price);
       }
     } catch (error) {
-      if (state.request === request && !failedHandlers.has(refreshNukePrices)) {
-        failedHandlers.add(refreshNukePrices);
-        console.warn("[OpenFront Audio] Could not read nuke prices", error);
+      if (state.request === request && !failedHandlers.has(refreshPrices)) {
+        failedHandlers.add(refreshPrices);
+        console.warn("[OpenFront Audio] Could not read prices", error);
       }
     } finally {
       if (state.request === request) state.request = null;
@@ -1549,7 +1665,7 @@
 
   function quotedPrice(game, type) {
     if (game.config?.()?.isUnitDisabled?.(type)) return null;
-    const price = nukePriceState.prices.get(type);
+    const price = priceState.prices.get(type);
     return price >= 0 ? price : null;
   }
 
@@ -1579,6 +1695,54 @@
       if (was === false && reached) requestSound(sound, 2000);
       canAffordState.reached.set(type, reached);
     }
+  }
+
+  // Cities and upgrades share a price that doubles from 125K up to 1M.
+  const THIRD_CITY_PRICE = 500_000;
+  const RANKED_QUEUES = new Set(["1v1", "2v2"]);
+  const firstBuildState = { cityPrice: null, topCityPrice: 0, cityReached: undefined, siloReached: undefined, hadSilo: false };
+
+  function wantsFirstBuilds(game) {
+    return isSoundEnabled("canAffordFirstBuilds") && (!panelState.firstBuildsRankedOnly ||
+      RANKED_QUEUES.has(game.config?.()?.gameConfig?.()?.rankedType));
+  }
+
+  function handleFirstBuildNotifications(game) {
+    const state = firstBuildState;
+    const me = game.myPlayer();
+    if (ownedLevels(me, UnitType.MissileSilo) > 0) state.hadSilo = true;
+    if (!wantsFirstBuilds(game)) {
+      state.cityPrice = null;
+      state.siloReached = undefined;
+      return;
+    }
+    const gold = Number(me.gold?.());
+    if (!Number.isFinite(gold)) return;
+    const covers = (price, was) => gold >= (was ? price * GOLD_REARM_RATIO : price);
+    let sound = false;
+
+    const cityPrice = quotedPrice(game, UnitType.City);
+    if (cityPrice) {
+      if (cityPrice !== state.cityPrice) {
+        // The first quote is silent. Leftover gold can trigger the next city alert.
+        state.cityReached = state.cityPrice === null ? undefined : false;
+        state.cityPrice = cityPrice;
+        state.topCityPrice = Math.max(state.topCityPrice, cityPrice);
+      }
+      const reached = covers(cityPrice, state.cityReached);
+      // A lower price can mean replacing a lost city.
+      if (state.cityReached === false && reached && cityPrice <= THIRD_CITY_PRICE &&
+        cityPrice === state.topCityPrice) sound = true;
+      state.cityReached = reached;
+    }
+
+    const siloPrice = !state.hadSilo && quotedPrice(game, UnitType.MissileSilo);
+    if (siloPrice) {
+      const reached = covers(siloPrice, state.siloReached);
+      if (state.siloReached === false && reached) sound = true;
+      state.siloReached = reached;
+    }
+    if (sound) requestSound("canAffordFirstBuilds", 1000);
   }
 
   const rivalMirvState = { levels: null };
@@ -1614,14 +1778,14 @@
   const POPULATION_SCAN_MS = 1000;
   const populationScanState = { nextAt: new Map(), all: new Set(), resync: new Set() };
 
-  function throttledPopulationScan(handler) {
+  function throttledPopulationScan(handler, everyUpdate) {
     populationScanState.all.add(handler);
     // Keep the handler's name for failure logging.
     return {
       [handler.name](game, updates) {
         const now = Date.now();
         const resync = populationScanState.resync.delete(handler);
-        if (!resync && now < (populationScanState.nextAt.get(handler) ?? 0)) return;
+        if (!resync && !everyUpdate?.() && now < (populationScanState.nextAt.get(handler) ?? 0)) return;
         populationScanState.nextAt.set(handler, now + POPULATION_SCAN_MS);
         resyncing = resync;
         try {
@@ -1651,11 +1815,12 @@
     handleTradeShipCapturedNotifications,
     handleWarshipCombatNotifications,
     handleMatchCountdownNotifications,
-    throttledPopulationScan(handleEnemyMissileSiloNotifications),
+    throttledPopulationScan(handleEnemyMissileSiloNotifications, () => enemyMissileSiloState.duelRivals !== null),
     throttledPopulationScan(handleWeakNeighborNotifications),
     handleDoomsdayNotifications,
-    refreshNukePrices,
+    refreshPrices,
     handleCanAffordNotifications,
+    handleFirstBuildNotifications,
     throttledPopulationScan(handleRivalMirvNotifications),
   ];
 
@@ -1678,6 +1843,7 @@
     landAttackState.seen.clear();
     landAttackState.frameTick = null;
     landAttackState.ourAttackTicks.clear();
+    landAttackState.lastAttackTicks.clear();
     landAttackState.heavyAttackers.clear();
     embargoState.announced.clear();
     spawnReminderState.done = false;
@@ -1695,11 +1861,14 @@
     matchCountdownState.over = false;
     enemyMissileSiloState.lastMaxLevels = null;
     enemyMissileSiloState.lastCounts.clear();
+    enemyMissileSiloState.duelRivals = null;
     doomsdayState.lastLevel = 0;
-    nukePriceState.prices.clear();
-    nukePriceState.request = null;
-    nukePriceState.nextAt = 0;
+    priceState.prices.clear();
+    priceState.request = null;
+    priceState.nextAt = 0;
+    priceState.askedAtCities = null;
     canAffordState.reached.clear();
+    Object.assign(firstBuildState, { cityPrice: null, topCityPrice: 0, cityReached: undefined, siloReached: undefined, hadSilo: false });
     rivalMirvState.levels = null;
     populationScanState.nextAt.clear();
     populationScanState.resync.clear();
@@ -1860,6 +2029,7 @@
         targeted: "A player marked you as a target: a radar ping and its echo.",
         rivalMirvSoon: "A connected human who is not your teammate (allies included) has gold at the share of the current MIRV price set here, 50 to 95%: a faint echo of the MIRV alarm. Once per rival, until their gold falls below 90% of that amount.",
         rivalMirvReady: "A connected human who is not your teammate (allies included) has enough gold for a MIRV at its current price, which rises with every MIRV launched. Gold only: they may have no silo. Rivals who already had the gold when you joined are silent.",
+        canAffordFirstBuilds: "Your gold covers your 1st, 2nd or 3rd city (125K, 250K, 500K) or your first missile silo (1M). Repeats for the same build only after your gold falls below 80% of its price. Silent with infinite gold.",
         canAffordHydrogen: "Your gold covers a hydrogen bomb plus a missile silo if you don't own one. Repeats only after your gold falls below 80% of the total.",
         canAffordMirv: "Your gold covers a MIRV plus a missile silo if you don't own one. Each MIRV launch raises the MIRV price. Repeats only after your gold falls below 80% of the total.",
         doomsdayWarning: "Doomsday Clock games: your side fell below the required share of the map and the countdown to decay started (tick-tock).",
@@ -1868,9 +2038,9 @@
         embargo: "A human player stopped trading with you. Nations are silent, and so is the automatic embargo from a player you are attacking.",
         embargoLifted: "A human player who embargoed you trades with you again (the embargo sound in reverse). Nations are silent, and so is the end of the automatic embargo from a player you attacked.",
         weakNeighbor: "A human or Nation sharing a land border with you is at or below 15% of their max troops. Once per player, until they recover above 20%. Silent for players you attacked in the last 15 seconds.",
-        spawnReminder: "Three seconds before the spawn phase ends, if you have not chosen a spawn. Not in singleplayer or random-spawn games.",
+        spawnReminder: "Three seconds before the spawn phase ends, whether or not you have chosen a spawn. Not in singleplayer or random-spawn games.",
         matchCountdown: "In a match with a time limit, a falling note at 5, 4, 3 and 2 seconds before time runs out, then a low octave on the last second. Preview plays the whole countdown.",
-        enemyMissileSiloIncrease: "Alerts only when a connected human who is not your teammate (allies included) builds past the highest total silo levels among those players. Counts each silo's level, and one per silo under construction; smaller totals, ties and reconnects are silent.",
+        enemyMissileSiloIncrease: "Tracks the highest individual silo total among connected human rivals, including allies outside your team. Each silo under construction counts as one level. In 1v1 and 2v2, each level added to the lead plays a separate chime. Ties and reconnects are silent.",
         chat: "Directed quick chat and emoji from other players. Nations are silent.",
         allianceRequest: "Incoming alliance requests. Requests from Nations are silent.",
         allianceRequestAccepted: "A player accepts your alliance request.",
@@ -1894,7 +2064,8 @@
             .map((sound) => {
               const tooltip = tooltipBySoundKey[sound.key];
               const tooltipAttr = tooltip ? ` title="${tooltip}"` : "";
-              const control = sound.key !== "rivalMirvSoon" ? "" : `
+              const control = sound.key === "canAffordFirstBuilds" ? `
+              <label class="ofio-audio-inline-option" title="Play this alert only in ranked 1v1 and 2v2 matches"><input type="checkbox" id="ofio-first-builds-ranked-only" ${panelState.firstBuildsRankedOnly ? "checked" : ""}>Ranked only</label>` : sound.key !== "rivalMirvSoon" ? "" : `
               <input type="number" class="ofio-audio-percent" id="ofio-rival-mirv-percent" min="${RIVAL_MIRV_SOON_PERCENT.min}" max="${RIVAL_MIRV_SOON_PERCENT.max}" step="5" value="${panelState.rivalMirvSoonPercent}" title="Share of the MIRV price that sounds this alert" aria-label="Share of the MIRV price, in percent" /><span class="ofio-audio-percent-sign">%</span>`;
               return `
             <div class="ofio-audio-sound-row">
@@ -2235,7 +2406,11 @@
     }
   }
 
+  // Always starts from the place the user chose, so a window that was briefly too small does not
+  // move the panel for good. A panel that was never dragged keeps its CSS position.
   function restorePanelPosition(panel) {
+    // A hidden panel measures as 0×0 and is placed when shown.
+    if (!panelState.panelVisible) return;
     const saved = loadPanelPosition();
     if (!saved) return;
     const clamped = clampPanelPosition(panel, saved.x, saved.y);
@@ -2287,13 +2462,7 @@
       event.preventDefault();
     });
 
-    window.addEventListener("resize", () => {
-      const rect = panel.getBoundingClientRect();
-      const clamped = clampPanelPosition(panel, rect.left, rect.top);
-      panel.style.left = `${clamped.x}px`;
-      panel.style.top = `${clamped.y}px`;
-      panel.style.right = "auto";
-    });
+    window.addEventListener("resize", () => restorePanelPosition(panel));
   }
 
   function attachPanelEventListeners(panel) {
@@ -2383,6 +2552,11 @@
     panel.querySelector("#ofio-rival-mirv-percent")?.addEventListener("change", (event) => {
       panelState.rivalMirvSoonPercent = clampRivalMirvSoonPercent(event.target.value);
       event.target.value = panelState.rivalMirvSoonPercent;
+      saveSettings();
+    });
+
+    panel.querySelector("#ofio-first-builds-ranked-only")?.addEventListener("change", (event) => {
+      panelState.firstBuildsRankedOnly = event.target.checked;
       saveSettings();
     });
 

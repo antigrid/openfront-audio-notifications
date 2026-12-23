@@ -18,12 +18,16 @@ Uncheck the box beside **🔊 Audio** to mute all script alerts. Use **−** to 
 | Incoming Threats | A nuke or naval invasion is headed for you, or another player marks you as a target. Turn on **Land Attack** for landings and land attacks with at least 20% of your troop count. A heavier sound means the incoming force matches or outnumbers your troops. |
 | Communication | Someone sends you a Quick Chat message or emoji. Turn on **Ally Target Request** to hear when an ally marks a target. |
 | Troop Management | Your troops reach 82% of capacity and troop growth slows. Turn on **Capacity Warning (65%)** for an earlier heads-up. |
-| Gold | You have enough gold for a MIRV. You can also enable a hydrogen bomb alert. If you still need a silo, the alert price includes one. |
+| Gold | You can afford a MIRV or, if enabled, a hydrogen bomb. Both alerts include the cost of a silo if you need one. Early city and silo alerts are on by default in ranked 1v1 and 2v2. |
 | Alliance Events | Someone requests an alliance or renewal, your alliance is about to expire, or an ally betrays you or disconnects. |
 | Ships | Your transport lands or sinks, your warship engages another warship or is destroyed, or someone captures your trade ship. |
-| Game Events | You receive a donation, a neighbor becomes weak, or a player places or lifts an embargo against you. There are also reminders to spawn and a countdown for timed matches. |
+| Game Events | You receive a donation, a neighbor becomes weak, or a player places or lifts an embargo against you. The spawn reminder sounds with three seconds left, even if you’ve picked a spot. Timed matches have a five-second countdown. |
+
+**Incoming Threats → Silo Lead Increased** totals each connected human rival’s silo levels, counting one per silo under construction. Turn it on to hear when the highest total rises. In matches that start as 1v1 or 2v2, the script checks every update (about 100 ms) and plays one chime per level gained, at least half a second apart. If both opponents start their first silo together, you hear one chime. Other matches use one-second checks and a two-second cooldown.
 
 Want advance warning about another player’s MIRV? Under **Incoming Threats**, turn on **Rival Nears MIRV Price** and choose a percentage (90% by default). **Rival Can Afford MIRV** sounds when a rival has enough gold to cover your quoted MIRV price, even if they have no silo.
+
+**Can Afford First Cities & Silo** plays a two-coin clink when you can afford one of your first three city levels (125K, 250K, 500K) or your first missile silo (1M). City upgrades count toward those levels. Uncheck **Ranked only** to include other matches. Infinite gold silences the alert.
 
 ## Make the game quieter
 
